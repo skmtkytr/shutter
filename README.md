@@ -1,25 +1,42 @@
 # shutter
 
-macOS の内蔵 SD スロットから Sony の静止画と動画を SMB 共有へコピーする CLI。
-SD のデータは削除しません。
+Import Sony photos and videos from your Mac’s built-in SD slot to an SMB share. Shutter sorts files by capture date, checks existing copies by SHA-256, and leaves the originals on the card. Run it from Terminal, open the menu bar panel, or enable automatic imports.
 
-## 設定と実行
+## Install
 
-GitHub の非公開リリースを読めるアカウントで gh にログインし、次のコマンドで導入します。
+Use [mise](https://mise.jdx.dev/) to install the prebuilt macOS release and ExifTool. The [public releases](https://github.com/skmtkytr/shutter/releases) include Apple silicon and Intel binaries. No GitHub login, token, or Go toolchain is required.
 
 ```sh
-GITHUB_TOKEN="$(gh auth token)" mise use -g github:skmtkytr/shutter@0.2.1 exiftool@13.72
+MISE_USE_VERSIONS_HOST=false mise use -g github:skmtkytr/shutter@0.2.1 exiftool@13.72
 ```
 
-`~/.config/shutter/config.toml` の例です。Finder で共有に一度接続し、認証情報をキーチェーンに保存してください。URL とマウント先は実際の接続に合わせます。
+The environment variable makes mise look up the release directly on GitHub for this command only. If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
 
-```toml
+## First import
+
+### 1. Connect the share
+
+In Finder, press **Command-K** and connect to `smb://example._smb._tcp.local/share`. Replace `example` and `share` with your server and share names. Save the credentials in Keychain if you want automatic reconnection.
+
+Shutter checks the SMB server, share name, and mount point before writing. The current release expects a Bonjour URL in the format above. Keep credentials and subdirectories out of the URL.
+
+### 2. Configure Shutter
+
+Run this block to create `~/.config/shutter/config.toml`. It leaves an existing configuration in place.
+
+```sh
+(
+umask 077
+mkdir -p ~/.config/shutter
+config=~/.config/shutter/config.toml
+if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+  cat > "$config" <<'TOML'
 [camera]
 models = ["ILCE-7CM2"]
 
 [nas]
-url = "smb://camera._smb._tcp.local/media"
-mountpoint = "/Volumes/media"
+url = "smb://example._smb._tcp.local/share"
+mountpoint = "/Volumes/share"
 
 [import]
 photos = "photos"
@@ -30,48 +47,111 @@ date_format = "20060102"
 verify = true
 auto_eject = true
 notify = true
+TOML
+fi
+)
 ```
 
-- `shutter doctor` で設定、依存コマンド、SD、マウント済み共有を確認します。
-- `shutter import --dry-run` はカードから候補を読みます。NAS への接続、書き込み、取り出しは行いません。
-- `shutter import` で取り込みます。LaunchAgent からも同じコマンドを呼び出します。
-- `shutter status` は現在の接続状態、`shutter history` は取り込み履歴を表示します。
+Open the file with `open -e ~/.config/shutter/config.toml`. Set `models` to the camera model identifiers in your media metadata. The example uses the Sony α7C II. Match `url` and `mountpoint` to the share you mounted in Finder.
 
-## メニューバーから取り込む
+The photo and video paths are relative to the share. With the example settings, a RAW and JPEG pair captured on May 12, 2026 goes to `photos/20260512/`. A clip from that day goes to `video/20260512/`. The date format uses Go’s reference date.
 
-macOS で cgo を有効にしてビルドした同じバイナリで `shutter menu` を実行します。
-Dock には表示されません。メニューバーのカメラをクリックすると、確認中・転送中の進捗、完了または保留の理由、直近の取り込み履歴が表示されます。
-進捗バーは確認と転送の各工程で処理した件数を示します。転送の処理済み件数にはスキップ分も含みます。
+### 3. Preview the card
 
-「今すぐ取り込む」は `shutter import` と同じロックを使います。メニューの起動だけでは取り込みは始まりません。
-写真・動画のボタンは、接続済みの共有にある保存先を Finder で開きます。
-手動取り込み中は終了ボタンが無効になります。
+Insert the card in the built-in reader. External USB readers are excluded.
 
-取り込み処理は `~/.config/shutter/progress.json` を一時ファイルからの置き換えで更新します。
-カードがないときは前回の結果を残します。`--dry-run` は進捗も履歴も書き込みません。
+```sh
+shutter doctor
+shutter import --dry-run
+```
 
-## 取り込みの範囲
+`doctor` checks the configuration, tools, card, and mounted share. The dry run lists candidate paths without mounting the share, copying files, recording history, or ejecting the card. It does not determine which files already exist on the NAS.
 
-DCIM の ARW・JPEG・HEIF と PRIVATE/M4ROOT/CLIP の MP4 を撮影日で分類します。
-Sony XML は動画の機種・撮影日時の判定に使います。XML 自体はコピーしません。
-機種・日時を確認できない場合はカードを残します。エラーを解消してから再実行してください。
+### 4. Start an import
 
-撮影情報は最大64件ずつ読み取ります。以前に写真を DCIM のフォルダ名のまま保存した場合や、動画を動画フォルダ直下に置いた場合も、同名ファイルの SHA-256 が一致すればコピーを省略します。照合中は NAS 上のファイルを読み取るため、大容量のカードでは時間がかかります。
+- **Terminal** — Run `shutter import`.
+- **Menu bar** — Run `shutter menu` and leave the terminal open. Click the camera icon and select the import button above the two folder buttons. The interface is in Japanese.
 
-新規ファイルには SD 上の原本の更新日時（mtime）を設定します。macOS の cgo ビルドでは、保存先が対応していれば作成日時（birthtime）も引き継ぎます。
-書き込みを閉じてから日時を設定し、再度閉じた後に更新日時をマイクロ秒単位で照合します。`verify = false` でもこの確認は行います。
-更新日時を設定・確認できない場合は取り込みを保留し、カードを自動で取り出しません。作成日時だけが保持できない場合は続行します。
-保存済みファイルの日時は変更しません。
+The sample configuration enables verification, notifications, and automatic ejection after a successful import. **Leave the card inserted until the import finishes.** Check the destination before formatting the card.
 
-新しいファイルを書き込んだ日付フォルダにも、コピー元の親フォルダの作成日時（対応時）と更新日時を反映します。同じ日付に複数のフォルダから取り込む場合は、最後に追加したファイルの親フォルダに合わせます。スキップだけの場合は既存の日時を変更しません。
+## Monitor progress
 
-同じ保存先に同じ内容があればスキップし、異なる内容なら SHA-256 をファイル名に追加します。
-保存先を変更したり、保存済みファイルを改名した場合は再度コピーされることがあります。
-上書き禁止のリネームが使えない SMB ではファイルを排他的に作成し、書き込み後に再照合します。
-この場合、書き込み中のファイルも見えます。強制終了や切断時に一時ファイルや不完全なファイルが残る場合があります。
-再実行後も既存ファイルは削除されません。カードの初期化前に保存先を確認してください。
+The camera icon opens a panel with the current phase, processed and newly copied counts, the last import, and shortcuts to both destination folders in Finder. The progress bar tracks each phase separately. Processed counts include files skipped after verification.
 
-## 開発
+Starting the menu alone does not start an import. The menu and command line use the same lock, so only one import runs at a time. Closing the menu does not disable a separate LaunchAgent.
+
+| Command | Purpose |
+| --- | --- |
+| `shutter status` | Check the card and SMB connection |
+| `shutter history` | List recorded import times and counts |
+| `shutter doctor` | Diagnose configuration, dependencies, and mounted volumes |
+
+Progress and history are stored in `~/.config/shutter/progress.json` and `~/.config/shutter/history.log`. A check with no card present leaves the last result visible.
+
+## Enable automatic imports (optional)
+
+After a successful manual import, run the following block in zsh. It registers a per-user LaunchAgent that runs `shutter import` when a volume mounts and every five minutes while you are logged in. Skip this step if you already manage an import job. macOS may prompt for access to removable or network volumes.
+
+```zsh
+(
+  set -eu
+  label=com.skmtkytr.shutter
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  if [[ -e "$plist" || -L "$plist" ]]; then
+    echo "Existing LaunchAgent found at $plist"
+    exit 1
+  fi
+  bin=$(whence -p mise)
+  plutil -create xml1 "$plist"
+  plutil -insert Label -string "$label" "$plist"
+  plutil -insert ProgramArguments -json '["exec","--","shutter","import"]' "$plist"
+  plutil -insert ProgramArguments.0 -string "$bin" "$plist"
+  plutil -insert WorkingDirectory -string "$HOME" "$plist"
+  plutil -insert EnvironmentVariables -json '{"MISE_AUTO_INSTALL":"false","MISE_EXEC_AUTO_INSTALL":"false"}' "$plist"
+  plutil -insert StartOnMount -bool YES "$plist"
+  plutil -insert StartInterval -integer 300 "$plist"
+  plutil -insert StandardErrorPath -string "$HOME/Library/Logs/shutter.log" "$plist"
+  plutil -lint "$plist"
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+)
+```
+
+This job runs independently of the menu. Check `~/Library/Logs/shutter.log` if an import stalls. If registration fails after the plist is created, inspect the file before retrying. The setup block refuses to overwrite it.
+
+To turn off this job, wait for the current import to finish, then unload the agent and move the plist to your home directory.
+
+```zsh
+launchctl bootout "gui/$(id -u)/com.skmtkytr.shutter" &&
+  mv -i ~/Library/LaunchAgents/com.skmtkytr.shutter.plist ~/
+```
+
+## What gets copied
+
+| Card path | Media | Default destination |
+| --- | --- | --- |
+| `DCIM/` | ARW, JPEG, HEIF | `photos/YYYYMMDD/` |
+| `PRIVATE/M4ROOT/CLIP/` | MP4 | `video/YYYYMMDD/` |
+
+Shutter reads metadata in batches of up to 64 files. Sony XML sidecars help identify the camera and the local capture date for videos. The XML files stay on the card. If a camera or capture date cannot be verified, the scan stops before copying. Videos need a timestamp with a time zone.
+
+### Existing backups and interruptions
+
+Shutter compares same-name files at the intended destination. It also checks older layouts that kept the original DCIM folder names or stored clips directly in the video folder. Matching content is skipped. Reading existing media over SMB can take time even when very little needs copying.
+
+If the destination name is taken by different content, Shutter adds the SHA-256 digest to the new filename. Renaming or moving a backup can cause a later import to copy it again.
+
+On shares without exclusive rename support, Shutter creates the final file exclusively and verifies it after writing. The file may be visible while it is still being written. A disconnection or forced exit can leave a partial file. Keep the card, resolve the reported error, and run the import again.
+
+### Timestamps
+
+Shutter preserves the source modification time and, where supported, the creation time. It checks modification times to microsecond precision after closing the writer, even with `verify = false`. If that check fails, the import stops and the card stays mounted.
+
+After adding a file, Shutter applies the source parent folder’s timestamps to the destination date folder. If multiple source folders contribute to one date, the last file added determines the folder timestamps. Ordinary duplicate checks leave existing timestamps alone. A retry can finish a pending timestamp update.
+
+## Development
+
+Review the repository’s `mise.toml` before trusting it. From a local checkout, run the following commands.
 
 ```sh
 mise trust
@@ -79,5 +159,4 @@ mise install
 mise run check
 ```
 
-テストは一時ディレクトリを使い、実カードや NAS にアクセスしません。
-リリース用タグ vX.Y.Z の push で macOS arm64 と amd64 向けのバイナリとチェックサムを作成します。
+The checks build the CLI, lint the code, and run race-enabled tests in temporary directories without a physical card or NAS. The menu bar requires macOS and cgo. Pushing a `vX.Y.Z` tag triggers the release workflow for macOS arm64 and amd64 archives and their checksums.
