@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+)
+
+type config struct {
+	Camera struct{ Models []string }
+	NAS    struct{ URL, Mountpoint string }
+	Import struct {
+		Photos, Videos string
+		Layout         string `toml:"date_format"`
+	}
+	Behavior struct {
+		Verify, Notify bool
+		Eject          bool `toml:"auto_eject"`
+	}
+}
+
+func parse(data []byte) (config, error) {
+	var c config
+	c.Behavior.Verify = true
+	c.Behavior.Notify = true
+	c.Import.Layout = "20060102"
+	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&c); err != nil {
+		return c, err
+	}
+	m := c.NAS.Mountpoint
+	if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
+		return c, errors.New("invalid NAS mountpoint")
+	}
+	u, err := url.Parse(c.NAS.URL)
+	if err != nil || u.Scheme != "smb" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return c, errors.New("invalid NAS URL")
+	}
+	host, ok := strings.CutSuffix(strings.ToLower(u.Host), "._smb._tcp.local")
+	if !ok || host == "" || strings.Count(u.Path, "/") != 1 || !local(strings.TrimPrefix(u.Path, "/")) {
+		return c, errors.New("expected smb://HOST._smb._tcp.local/share")
+	}
+	for _, p := range []*string{&c.Import.Photos, &c.Import.Videos} {
+		if filepath.Clean(*p) != *p {
+			return c, errors.New("invalid import path")
+		}
+		if filepath.IsAbs(*p) {
+			*p, err = filepath.Rel(m, *p)
+		}
+		if err != nil || !local(*p) {
+			return c, errors.New("import path outside share")
+		}
+	}
+	if len(c.Camera.Models) == 0 || !local(time.Now().Format(c.Import.Layout)) {
+		return c, errors.New("invalid models or date_format")
+	}
+	return c, nil
+}
+
+func local(p string) bool { return filepath.IsLocal(p) && p != "." && filepath.Clean(p) == p }
+
+func sameShare(raw, from string) bool {
+	u, e := url.Parse(raw)
+	v, f := url.Parse(from)
+	if e != nil || f != nil || v.Scheme != "" || v.RawQuery != "" || v.Fragment != "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, v.Host) && u.Path == v.Path
+}
+
+type volume struct{ path, id string }
+
+type app struct {
+	cfg     config
+	dir     string
+	card    func() (volume, error)
+	inspect func(*os.File) error
+	connect func() error
+	exif    func(string) ([]byte, error)
+	eject   func(string) error
+	notify  func(string)
+}
+
+func lock(dir string) (*os.File, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("import lock: %w", err)
+	}
+	return f, nil
+}
+
+func (a app) run(dry bool) (err error) {
+	l, err := lock(a.dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = l.Close() }()
+	v, err := a.card()
+	if errors.Is(err, errNoCard) {
+		fmt.Println(err)
+		return nil
+	}
+	count, copied := 0, 0
+	defer func() {
+		state := "完了"
+		if err != nil {
+			state = "保留"
+		}
+		msg := fmt.Sprintf("%s 対象 %d 件、新規 %d 件", state, count, copied)
+		if dry {
+			fmt.Println("dry-run", msg)
+			return
+		}
+		fmt.Println(msg)
+		if a.cfg.Behavior.Notify {
+			a.notify(msg)
+		}
+	}()
+	if err != nil {
+		return err
+	}
+	items, err := a.scan(v.path)
+	count = len(items)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return errors.New("no supported media")
+	}
+	if dry {
+		for _, it := range items {
+			fmt.Println(it.rel)
+		}
+		return nil
+	}
+	root, err := a.share()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	for _, it := range items {
+		added, e := a.save(root, it)
+		if e != nil {
+			return fmt.Errorf("%s: %w", it.rel, e)
+		}
+		if added {
+			copied++
+		}
+	}
+	if err = a.check(root); err != nil {
+		return err
+	}
+	if a.cfg.Behavior.Eject {
+		current, e := a.card()
+		if e != nil || current != v || !unchanged(v.path, items) {
+			return errors.New("SD changed")
+		}
+	}
+	if err = a.record(count, copied); err != nil {
+		return err
+	}
+	if a.cfg.Behavior.Eject {
+		return a.eject(v.id)
+	}
+	return nil
+}
+
+func (a app) record(count, copied int) error {
+	f, err := os.OpenFile(filepath.Join(a.dir, "history.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, "%s total=%d copied=%d\n", time.Now().Format(time.RFC3339), count, copied)
+	return errors.Join(err, f.Close())
+}
+
+func cli(args []string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(home, ".config/shutter")
+	cmd := strings.Join(args, " ")
+	switch cmd {
+	case "history":
+		b, e := os.ReadFile(filepath.Join(dir, "history.log"))
+		if errors.Is(e, os.ErrNotExist) {
+			return nil
+		}
+		fmt.Print(string(b))
+		return e
+	case "doctor", "status", "import", "import --dry-run":
+	default:
+		return errors.New("usage: shutter import [--dry-run] | doctor | status | history")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.toml"))
+	if err != nil {
+		return err
+	}
+	c, err := parse(data)
+	if err != nil {
+		return err
+	}
+	a := system(c, dir)
+	if cmd == "doctor" || cmd == "status" {
+		if cmd == "doctor" {
+			if err = dependencies(); err != nil {
+				return err
+			}
+			fmt.Println("config and tools OK")
+		}
+		v, e := a.card()
+		if e == nil {
+			fmt.Println("SD", v.id)
+		} else if errors.Is(e, errNoCard) {
+			fmt.Println(e)
+			e = nil
+		}
+		f, m := a.openShare()
+		if m == nil {
+			_ = f.Close()
+			fmt.Println("SMB OK")
+		}
+		return errors.Join(e, m)
+	}
+	return a.run(cmd == "import --dry-run")
+}
+
+func main() {
+	if err := cli(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

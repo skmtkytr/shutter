@@ -1,0 +1,41 @@
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - run: mise run check
+      - run: |
+          set -eu
+          for arch in arm64 amd64; do
+            GOARCH="$arch" CGO_ENABLED=1 go build -trimpath -o bin/shutter ./cmd/shutter
+            tar -czf "shutter_darwin_${arch}.tar.gz" -C bin shutter
+          done
+          shasum -a 256 shutter_*.tar.gz > checksums.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: |
+            shutter_*.tar.gz
+            checksums.txt
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: binaries
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" --generate-notes shutter_*.tar.gz checksums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
