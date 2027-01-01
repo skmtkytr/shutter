@@ -78,14 +78,16 @@ func sameShare(raw, from string) bool {
 type volume struct{ path, id string }
 
 type app struct {
-	cfg     config
-	dir     string
-	card    func() (volume, error)
-	inspect func(*os.File) error
-	connect func() error
-	exif    func(string) ([]byte, error)
-	eject   func(string) error
-	notify  func(string)
+	pending  string
+	cfg      config
+	dir      string
+	card     func() (volume, error)
+	inspect  func(*os.File) error
+	setTimes func(*os.File, os.FileInfo) error
+	connect  func() error
+	exif     func(string) ([]byte, error)
+	eject    func(string) error
+	notify   func(string)
 }
 
 func lock(dir string) (*os.File, error) {
