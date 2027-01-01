@@ -150,6 +150,14 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if match, e := a.legacyMatch(root, it, hash); e != nil {
+		return false, e
+	} else if match {
+		if !same() {
+			return false, errors.New("source changed")
+		}
+		return false, nil
+	}
 	dir, err := a.directory(root, filepath.Dir(it.rel))
 	if err != nil {
 		return false, err

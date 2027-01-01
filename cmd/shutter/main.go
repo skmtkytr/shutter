@@ -100,7 +100,16 @@ func lock(dir string) (*os.File, error) {
 	return f, nil
 }
 
-func (a app) run(dry bool) (err error) {
+func (a app) run(dry bool) error {
+	err := a.importCard(dry)
+	if errors.Is(err, errNoCard) {
+		fmt.Println(err)
+		return nil
+	}
+	return err
+}
+
+func (a app) importCard(dry bool) (err error) {
 	l, err := lock(a.dir)
 	if err != nil {
 		return err
@@ -108,16 +117,25 @@ func (a app) run(dry bool) (err error) {
 	defer func() { _ = l.Close() }()
 	v, err := a.card()
 	if errors.Is(err, errNoCard) {
-		fmt.Println(err)
-		return nil
+		return err
 	}
-	count, copied := 0, 0
+	p := progress{PID: os.Getpid()}
+	report := func(state string, done, total int) {
+		p.State, p.Done, p.Total = state, done, total
+		if !dry {
+			if e := p.write(a.dir); e != nil {
+				fmt.Fprintln(os.Stderr, "progress:", e)
+			}
+		}
+	}
 	defer func() {
 		state := "完了"
 		if err != nil {
 			state = "保留"
+			p.Reason = err.Error()
 		}
-		msg := fmt.Sprintf("%s 対象 %d 件、新規 %d 件", state, count, copied)
+		report(state, p.Done, p.Total)
+		msg := fmt.Sprintf("%s 対象 %d 件、新規 %d 件", state, p.Total, p.Copied)
 		if dry {
 			fmt.Println("dry-run", msg)
 			return
@@ -130,12 +148,12 @@ func (a app) run(dry bool) (err error) {
 	if err != nil {
 		return err
 	}
-	items, err := a.scan(v.path)
-	count = len(items)
+	report("確認中", 0, 0)
+	items, err := a.scan(v.path, func(done, total int) { report("確認中", done, total) })
 	if err != nil {
 		return err
 	}
-	if count == 0 {
+	if len(items) == 0 {
 		return errors.New("no supported media")
 	}
 	if dry {
@@ -144,6 +162,7 @@ func (a app) run(dry bool) (err error) {
 		}
 		return nil
 	}
+	report("転送中", 0, len(items))
 	root, err := a.share()
 	if err != nil {
 		return err
@@ -155,8 +174,9 @@ func (a app) run(dry bool) (err error) {
 			return fmt.Errorf("%s: %w", it.rel, e)
 		}
 		if added {
-			copied++
+			p.Copied++
 		}
+		report("転送中", p.Done+1, len(items))
 	}
 	if err = a.check(root); err != nil {
 		return err
@@ -167,7 +187,7 @@ func (a app) run(dry bool) (err error) {
 			return errors.New("SD changed")
 		}
 	}
-	if err = a.record(count, copied); err != nil {
+	if err = a.record(p.Total, p.Copied); err != nil {
 		return err
 	}
 	if a.cfg.Behavior.Eject {
@@ -193,6 +213,8 @@ func cli(args []string) error {
 	dir := filepath.Join(home, ".config/shutter")
 	cmd := strings.Join(args, " ")
 	switch cmd {
+	case "menu":
+		return menu(dir)
 	case "history":
 		b, e := os.ReadFile(filepath.Join(dir, "history.log"))
 		if errors.Is(e, os.ErrNotExist) {
@@ -202,17 +224,12 @@ func cli(args []string) error {
 		return e
 	case "doctor", "status", "import", "import --dry-run":
 	default:
-		return errors.New("usage: shutter import [--dry-run] | doctor | status | history")
+		return errors.New("usage: shutter import [--dry-run] | doctor | status | history | menu")
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "config.toml"))
+	a, err := loadApp(dir)
 	if err != nil {
 		return err
 	}
-	c, err := parse(data)
-	if err != nil {
-		return err
-	}
-	a := system(c, dir)
 	if cmd == "doctor" || cmd == "status" {
 		if cmd == "doctor" {
 			if err = dependencies(); err != nil {
@@ -242,4 +259,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func loadApp(dir string) (app, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "config.toml"))
+	if err != nil {
+		return app{}, err
+	}
+	c, err := parse(data)
+	if err != nil {
+		return app{}, err
+	}
+	return system(c, dir), nil
 }

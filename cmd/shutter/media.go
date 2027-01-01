@@ -167,12 +167,21 @@ func media(root string) ([]item, error) {
 	return items, nil
 }
 
-func (a app) scan(root string) ([]item, error) {
+func (a app) scan(root string, checked func(int, int)) ([]item, error) {
 	items, err := media(root)
 	if err != nil {
 		return nil, err
 	}
+	batch := a.exif == nil
 	for i, it := range items {
+		checked(i, len(items))
+		if batch && i%64 == 0 {
+			a.exif, err = metadataBatch(items[i:min(i+64, len(items))])
+			if err != nil {
+				return items, err
+			}
+		}
+
 		video := it.rel != "DCIM"
 		dest := a.cfg.Import.Photos
 		if video {
