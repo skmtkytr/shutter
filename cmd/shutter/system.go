@@ -103,8 +103,5 @@ func system(c config, dir string) app {
 			}
 		},
 		eject: func(id string) error { return exec.Command("/usr/sbin/diskutil", "eject", id).Run() },
-		exif: func(p string) ([]byte, error) {
-			return exec.Command("exiftool", "-config", "", "-j", "-Make", "-Model", "-DateTimeOriginal", "-CreationDate", "-CreateDate", "-MediaCreateDate", p).Output()
-		},
 	}
 }
