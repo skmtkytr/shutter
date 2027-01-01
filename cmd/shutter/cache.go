@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -79,8 +80,28 @@ func (c catalog) load(path string) map[string]record {
 	var old catalog
 	b, err := io.ReadAll(io.LimitReader(f, 64<<20))
 	if err != nil || json.Unmarshal(b, &doc) != nil || doc.SHA256 != fmt.Sprintf("%x", sha256.Sum256(doc.Data)) ||
-		json.Unmarshal(doc.Data, &old) != nil || old.UUID != c.UUID || !reflect.DeepEqual(old.Config, c.Config) {
+		json.Unmarshal(doc.Data, &old) != nil || old.UUID != c.UUID {
 		return nil
+	}
+	hadLuna := slices.Contains(old.Config.Camera.Models, lunaModel)
+	if !reflect.DeepEqual(old.Config, c.Config) {
+		models := c.Config.Camera.Models
+		i := slices.Index(models, lunaModel)
+		if i < 0 || hadLuna {
+			return nil
+		}
+		c.Config.Camera.Models = slices.Delete(slices.Clone(models), i, i+1)
+		if !reflect.DeepEqual(old.Config, c.Config) {
+			return nil
+		}
+	}
+	if !hadLuna {
+		// v0.3 treated Camera01 JPEG files as ordinary Sony candidates.
+		for key := range old.Files {
+			if inLunaFolder(key) {
+				delete(old.Files, key)
+			}
+		}
 	}
 	return old.Files
 }
@@ -178,4 +199,34 @@ func (a app) hits(root *os.Root, card string, items []item, old map[string]recor
 		_ = dir.Close()
 	}
 	return nil
+}
+
+// On SMB the directory listing can report mtime as ctime after a write.
+// Record the same representation the next import will compare, only for
+// new verified files whose identity, size and modification time still match.
+func (a app) refreshPublished(root *os.Root, next catalog, groups map[string][]string) {
+	for parent, keys := range groups {
+		dir, err := a.openDirectory(root, parent, false)
+		if err != nil {
+			continue
+		}
+		entries := folderStamps(dir)
+		_ = dir.Close()
+		for _, key := range keys {
+			r := next.Files[key]
+			if actual, ok := entries[filepath.Base(r.Path)]; ok {
+				r.Target = publishedStamp(r.Target, actual)
+				next.Files[key] = r
+			}
+		}
+	}
+}
+
+func publishedStamp(verified, listed stamp) stamp {
+	candidate := verified
+	candidate.CtimeNS = verified.MtimeNS
+	if listed == candidate {
+		return listed
+	}
+	return verified
 }

@@ -3,14 +3,18 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 )
 
-func readExif(paths []string) ([]byte, error) {
+func readExif(paths []string, embedded bool) ([]byte, error) {
 	args := []string{"-config", "", "-j", "-Make", "-Model", "-DateTimeOriginal", "-CreationDate", "-CreateDate", "-MediaCreateDate"}
+	if embedded {
+		args = append(args, "-ee")
+	}
 	return exec.Command("exiftool", append(args, paths...)...).Output()
 }
 
@@ -35,17 +39,28 @@ func indexRows(data []byte, paths []string) (map[string][]byte, error) {
 	return out, nil
 }
 func metadataBatch(items []item) (func(string) ([]byte, error), error) {
-	paths := make([]string, len(items))
-	for i, it := range items {
-		paths[i] = it.src
+	var regular, embedded []string
+	for _, it := range items {
+		if it.rel == lunaDir && strings.EqualFold(filepath.Ext(it.src), ".mp4") {
+			embedded = append(embedded, it.src)
+		} else {
+			regular = append(regular, it.src)
+		}
 	}
-	data, e := readExif(paths)
-	if e != nil {
-		return nil, e
-	}
-	rows, e := indexRows(data, paths)
-	if e != nil {
-		return nil, e
+	rows := make(map[string][]byte, len(items))
+	for i, paths := range [][]string{regular, embedded} {
+		if len(paths) == 0 {
+			continue
+		}
+		data, e := readExif(paths, i == 1)
+		if e != nil {
+			return nil, e
+		}
+		group, e := indexRows(data, paths)
+		if e != nil {
+			return nil, e
+		}
+		maps.Copy(rows, group)
 	}
 	return func(p string) ([]byte, error) { return rows[p], nil }, nil
 }

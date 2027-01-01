@@ -1,16 +1,16 @@
 # shutter
 
-Import Sony photos and videos from your Mac’s built-in SD slot to an SMB share. Shutter sorts files by capture date, remembers SHA-256 verified copies, and leaves the originals on the card. Run it from Terminal, open the menu bar panel, or enable automatic imports.
+Import Sony and Insta360 Luna Ultra photos and videos from your Mac’s built-in SD slot to an SMB share. Shutter sorts files by capture date, remembers SHA-256 verified copies, and leaves the originals on the card. Run it from Terminal, open the menu bar panel, or enable automatic imports.
 
 ## Install
 
 Use [mise](https://mise.jdx.dev/) to install the prebuilt macOS release and ExifTool. The [public releases](https://github.com/skmtkytr/shutter/releases) include Apple silicon and Intel binaries. No GitHub login, token, or Go toolchain is required.
 
 ```sh
-mise use -g github:skmtkytr/shutter@0.3.0 exiftool@13.72
+mise use -g github:skmtkytr/shutter@0.4.0 exiftool@13.72
 ```
 
-If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.3.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
+If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.4.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
 
 If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
 
@@ -55,6 +55,8 @@ fi
 ```
 
 Open the file with `open -e ~/.config/shutter/config.toml`. Set `models` to the camera model identifiers in your media metadata. The example uses the Sony α7C II. Match `url` and `mountpoint` to the share you mounted in Finder.
+
+To enable Luna Ultra, add the exact entry `"Insta360 Luna Ultra"` to `[camera]`. For both cameras, use `models = ["ILCE-7CM2", "Insta360 Luna Ultra"]`. For Luna alone, use `models = ["Insta360 Luna Ultra"]`.
 
 The photo and video paths are relative to the share. With the example settings, a RAW and JPEG pair captured on May 12, 2026 goes to `photos/20260512/`. A clip from that day goes to `video/20260512/`. The date format uses Go’s reference date.
 
@@ -132,10 +134,20 @@ launchctl bootout "gui/$(id -u)/com.skmtkytr.shutter" &&
 
 | Card path | Media | Default destination |
 | --- | --- | --- |
-| `DCIM/` | ARW, JPEG, HEIF | `photos/YYYYMMDD/` |
-| `PRIVATE/M4ROOT/CLIP/` | MP4 | `video/YYYYMMDD/` |
+| Sony `DCIM/` (except `Camera01/`) | ARW, JPEG, HEIF | `photos/YYYYMMDD/` |
+| Sony `PRIVATE/M4ROOT/CLIP/` | MP4 | `video/YYYYMMDD/` |
+| Luna `DCIM/Camera01/` | JPG, JPEG, DNG | `photos/YYYYMMDD/` |
+| Luna `DCIM/Camera01/` | MP4 | `video/YYYYMMDD/` |
 
-Shutter reads metadata in batches of up to 64 files. Sony XML sidecars help identify the camera and the local capture date for videos. The XML files stay on the card. If a camera or capture date cannot be verified, the scan stops before copying. Videos need a timestamp with a time zone.
+Shutter reads metadata in batches of up to 64 files. Sony XML sidecars help identify the camera and the local capture date for videos. The XML files stay on the card. If a camera or capture date cannot be verified, the scan stops before copying. Sony videos need a timestamp with a time zone.
+
+### Luna Ultra limits
+
+For automatic imports, use a microSD card in an SD adapter in the built-in reader. Internal camera storage and USB connections are outside the scope of the SD importer. Shutter accepts Luna files directly inside `DCIM/Camera01/` only. Each LRV preview requires an MP4 with the same filename stem or a matching `VID_` stem in place of `LRV_`. The importer also pairs an `LRV_` preview numbered `01` with a `VID_` master numbered `00` when their timestamp and sequence number match. Previews and the DCIM index files `fileinfo_list.list` and `.editinfo_list.list` stay on the card. An orphan preview or an unsupported media file stops the import and leaves the card mounted. See the [Luna Ultra guide](https://www.insta360.com/guide/lunaultra) and [SD card file formats](https://onlinemanual.insta360.com/lunaultra/en-us/operation-tutorials/sdcard-file-storage/file-format).
+
+Shutter runs ExifTool with `-ee` only for Camera01 MP4s to read embedded metadata. The full model `Insta360 Luna Ultra` can stand alone. The short model `Luna Ultra` requires make `Insta360`. A conflicting make stops the import. Filenames never establish camera identity.
+
+Luna videos use a zoned capture time when available. Otherwise, Shutter reads camera-local time from a valid name such as `VID_20261231_235959_00_001.mp4`. Renaming a clip can remove this fallback. Photos require a metadata date.
 
 ### Existing backups and interruptions
 
@@ -148,6 +160,8 @@ On shares without exclusive rename support, Shutter creates the final file exclu
 ### Incremental verification
 
 By default, Shutter keeps a local record of SHA-256 matches in `~/.config/shutter/verified-<VOLUME-UUID>.json`. On later imports it checks the card path, configuration, video sidecar, and the actual backup path, including legacy folders and conflict suffixes. It compares sizes, modification times, file IDs and macOS change times. For FAT and exFAT cards it uses creation time instead of file IDs and change times, which may vary across mounts. On macOS it fetches backup attributes by directory where supported. Unchanged matches skip ExifTool and content reads on both drives. A new copy made with `verify = false` must pass a later SHA-256 comparison before it can be reused.
+
+When upgrading from v0.3.0, adding only `"Insta360 Luna Ultra"` preserves existing Sony verification records. Shutter rechecks Camera01 files. Other configuration changes invalidate the cache.
 
 Missing or changed files go through the normal import checks. A missing volume UUID or an unreadable or corrupt record forces a fresh scan. Dry runs ignore these records and leave them untouched.
 

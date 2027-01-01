@@ -32,8 +32,8 @@ type sidecar struct {
 
 var sidecarSuffixes = []string{"M01.XML", "M01.xml", ".XML", ".xml"}
 
-func (a app) capture(path string, video bool) (time.Time, error) {
-	var zero time.Time
+func (a app) readTags(path string) (tags, error) {
+	var zero tags
 	data, err := a.exif(path)
 	if err != nil {
 		return zero, err
@@ -42,7 +42,15 @@ func (a app) capture(path string, video bool) (time.Time, error) {
 	if json.Unmarshal(data, &rows) != nil || len(rows) != 1 || rows[0].Error != "" {
 		return zero, errors.New("invalid ExifTool output")
 	}
-	t := rows[0]
+	return rows[0], nil
+}
+
+func (a app) capture(path string, video bool) (time.Time, error) {
+	var zero time.Time
+	t, err := a.readTags(path)
+	if err != nil {
+		return zero, err
+	}
 	var x sidecar
 	if video {
 		side, e := a.sidecarKey(path)
@@ -73,7 +81,7 @@ func (a app) capture(path string, video bool) (time.Time, error) {
 		return zero, errors.New("unexpected make")
 	}
 	for _, model := range a.cfg.Camera.Models {
-		if t.Model == "" || (!strings.EqualFold(model, t.Model) && !strings.EqualFold(model, "SONY "+t.Model)) {
+		if strings.EqualFold(model, lunaModel) || t.Model == "" || (!strings.EqualFold(model, t.Model) && !strings.EqualFold(model, "SONY "+t.Model)) {
 			continue
 		}
 		if video {
@@ -109,6 +117,9 @@ nextDate:
 
 func media(root string) ([]item, error) {
 	var items []item
+	clips := make(map[string]bool)
+	var previews []string
+
 	for _, dir := range []string{"DCIM", "PRIVATE/M4ROOT/CLIP"} {
 		video := dir != "DCIM"
 		base := filepath.Join(root, dir)
@@ -130,14 +141,36 @@ func media(root string) ([]item, error) {
 			}
 			ext := strings.ToUpper(filepath.Ext(p))
 
-			if video {
+			source := dir
+			rel, e := filepath.Rel(root, p)
+			if e != nil {
+				return e
+			}
+			if d.Type().IsRegular() && (strings.EqualFold(rel, "DCIM/fileinfo_list.list") || strings.EqualFold(rel, "DCIM/.editinfo_list.list")) {
+				return nil
+			}
+			if strings.EqualFold(filepath.Dir(rel), lunaDir) {
+				source = lunaDir
+				stem := strings.ToUpper(strings.TrimSuffix(d.Name(), filepath.Ext(p)))
+				switch ext {
+				case ".JPG", ".JPEG", ".DNG":
+				case ".MP4":
+					clips[stem] = true
+				case ".LRV":
+					previews = append(previews, stem)
+					return nil
+				default:
+					return fmt.Errorf("unknown Luna media: %s", d.Name())
+				}
+			} else if inLunaFolder(rel) {
+				return fmt.Errorf("unexpected Camera01 subfolder: %s", d.Name())
+			} else if video {
 				if ext == ".XML" {
 					return nil
 				}
 				if ext != ".MP4" {
 					return fmt.Errorf("unknown clip: %s", d.Name())
 				}
-
 			} else {
 				switch ext {
 				case ".ARW", ".JPG", ".JPEG", ".HEIF", ".HIF", ".HEIC":
@@ -154,11 +187,16 @@ func media(root string) ([]item, error) {
 			if !info.Mode().IsRegular() || info.Size() == 0 {
 				return errors.New("invalid media file")
 			}
-			items = append(items, item{src: p, rel: dir, info: info})
+			items = append(items, item{src: p, rel: source, info: info})
 			return nil
 		})
 		if err != nil {
 			return nil, err
+		}
+	}
+	for _, stem := range previews {
+		if !pairedPreview(stem, clips) {
+			return nil, fmt.Errorf("missing MP4 for %s.LRV", stem)
 		}
 	}
 	return items, nil
@@ -176,12 +214,16 @@ func (a app) scan(items []item, checked func(int)) error {
 			}
 		}
 
-		video := it.rel != "DCIM"
+		video := strings.EqualFold(filepath.Ext(it.src), ".mp4")
 		dest := a.cfg.Import.Photos
 		if video {
 			dest = a.cfg.Import.Videos
 		}
-		dt, e := a.capture(it.src, video)
+		capture := a.capture
+		if it.rel == lunaDir {
+			capture = a.lunaCapture
+		}
+		dt, e := capture(it.src, video)
 		if e != nil {
 			return fmt.Errorf("%s: %w", filepath.Base(it.src), e)
 		}
