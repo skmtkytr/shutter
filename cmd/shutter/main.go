@@ -236,6 +236,7 @@ func (a app) importCard(dry bool) (err error) {
 			return err
 		}
 	}
+	newFiles := make(map[string][]string)
 	for _, it := range misses {
 		var verified verification
 		a.verified = &verified
@@ -253,9 +254,14 @@ func (a app) importCard(dry bool) (err error) {
 			}
 			key, _ := filepath.Rel(v.path, it.src)
 			next.Files[key] = record{verified, it.rel, a.sourceStamp(it.info), side}
+			if added {
+				parent := filepath.Dir(verified.Path)
+				newFiles[parent] = append(newFiles[parent], key)
+			}
 		}
 		report("転送中", p.Done+1, total)
 	}
+	a.refreshPublished(root, next, newFiles)
 	if err = a.check(root); err != nil {
 		return err
 	}

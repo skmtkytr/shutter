@@ -250,3 +250,22 @@ func TestSMBDelayedMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishedStamp(t *testing.T) {
+	old := stamp{Size: 500, Inode: 42, MtimeNS: 100, CtimeNS: 200}
+	after := old
+	after.CtimeNS = after.MtimeNS
+	if got := publishedStamp(old, after); got != after {
+		t.Fatal(got)
+	}
+	for _, changed := range []stamp{
+		{Size: 501, Inode: 42, MtimeNS: 100, CtimeNS: 100},
+		{Size: 500, Inode: 45, MtimeNS: 100, CtimeNS: 100},
+		{Size: 500, Inode: 42, MtimeNS: 101, CtimeNS: 101},
+		{Size: 500, Inode: 42, MtimeNS: 100, CtimeNS: 300},
+	} {
+		if got := publishedStamp(old, changed); got != old {
+			t.Fatal("adopted changed file", got)
+		}
+	}
+}
