@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var errOffline = errors.New("SMB not mounted")
@@ -104,7 +105,7 @@ func clearPartial(dir *os.Root, tmp string, src *os.File) error {
 	if err != nil {
 		return err
 	}
-	if !st.Mode().IsRegular() {
+	if !singleFile(st) {
 		return errors.New("unsafe partial file")
 	}
 	want, err := digest(io.NewSectionReader(src, 0, st.Size()))
@@ -114,7 +115,7 @@ func clearPartial(dir *os.Root, tmp string, src *os.File) error {
 	if err := verifyTemp(dir, tmp, want); err != nil {
 		return err
 	}
-	return dir.Remove(tmp)
+	return removeCreated(dir, tmp, st)
 }
 
 func existing(dir *os.Root, name string) (string, error) {
@@ -192,7 +193,16 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = dir.Remove(tmp) }()
+	created, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	defer func() {
+		if tmp != "" {
+			_ = removeCreated(dir, tmp, created)
+		}
+	}()
 	n, err := io.Copy(f, src)
 	if err == nil {
 		err = f.Sync()
@@ -208,13 +218,51 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 			return false, err
 		}
 	}
+	if _, err = statCreated(dir, tmp, created); err != nil {
+		return false, err
+	}
 	if err = publish(dir, tmp, name); errors.Is(err, syscall.ENOTSUP) {
-		err = exclusiveCopy(dir, tmp, name, hash)
+		err = a.exclusiveCopy(dir, tmp, name, hash, it.info)
+	} else if err == nil {
+		err = a.finishCopy(dir, name, created, it.info, "")
 	}
 	if err != nil {
 		return false, err
 	}
+	// Deleting the staging file also changes the directory mtime.
+	if err = removeCreated(dir, tmp, created); err != nil {
+		return false, err
+	}
+	tmp = ""
+	if err = restoreFolderTimes(dir, filepath.Dir(it.src)); err != nil {
+		return false, fmt.Errorf("folder timestamps: %w", err)
+	}
 	return true, nil
+}
+
+func restoreFolderTimes(dir *os.Root, source string) error {
+	original, err := os.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if !original.IsDir() {
+		return errors.New("source directory changed")
+	}
+	f, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(setFileTimes(f, original), f.Close()); err != nil {
+		return err
+	}
+	st, err := dir.Stat(".")
+	if err != nil {
+		return err
+	}
+	if st.ModTime().UnixMicro() != original.ModTime().UnixMicro() {
+		return fmt.Errorf("mtime mismatch: got %v, want %v", st.ModTime(), original.ModTime())
+	}
+	return nil
 }
 
 func verifyTemp(dir *os.Root, tmp, want string) error {
@@ -241,7 +289,7 @@ func validateMount(c config, fs, mount, from string) error {
 // Some SMB mounts reject both exclusive rename and hard links.
 // Create the destination exclusively and verify it after closing it.
 // Never remove a name that has since been replaced by another writer.
-func exclusiveCopy(dir *os.Root, tmp, name, want string) error {
+func (a app) exclusiveCopy(dir *os.Root, tmp, name, want string, source os.FileInfo) error {
 	in, err := dir.Open(tmp)
 	if err != nil {
 		return err
@@ -259,17 +307,104 @@ func exclusiveCopy(dir *os.Root, tmp, name, want string) error {
 		err = out.Sync()
 	}
 	err = errors.Join(err, out.Close())
-	if err == nil {
-		var got string
-		got, err = existing(dir, name)
-		if err == nil && got != want {
-			err = errors.New("destination SHA256 mismatch")
+	if err != nil {
+		return errors.Join(err, removeCreated(dir, name, created))
+	}
+	return a.finishCopy(dir, name, created, source, want)
+}
+
+func removeCreated(dir *os.Root, name string, created os.FileInfo) error {
+	st, err := dir.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if created != nil && singleFile(st) && os.SameFile(created, st) {
+		return dir.Remove(name)
+	}
+	return nil
+}
+
+func singleFile(st os.FileInfo) bool {
+	return st.Mode().IsRegular() && st.Sys().(*syscall.Stat_t).Nlink == 1
+}
+
+func checkCreated(st, created os.FileInfo) error {
+	if !singleFile(st) || !os.SameFile(st, created) {
+		return errors.New("destination replaced or linked")
+	}
+	return nil
+}
+
+func statCreated(dir *os.Root, name string, created os.FileInfo) (os.FileInfo, error) {
+	st, err := dir.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	return st, checkCreated(st, created)
+}
+
+// SMB may replace mtime when the data writer closes. Use a fresh descriptor
+// for metadata and read back the final name only after that descriptor closes.
+func (a app) finishCopy(dir *os.Root, name string, created, source os.FileInfo, want string) (err error) {
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, removeCreated(dir, name, created))
+		}
+	}()
+	if _, err = statCreated(dir, name, created); err != nil {
+		return err
+	}
+	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	err = a.verifyAndSetTimes(f, created, source, want)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	st, err := statCreated(dir, name, created)
+	if err != nil {
+		return err
+	}
+	if st.ModTime().UnixMicro() != source.ModTime().UnixMicro() {
+		return fmt.Errorf("mtime mismatch: got %v, want %v", st.ModTime(), source.ModTime())
+	}
+	return nil
+}
+
+func (a app) verifyAndSetTimes(f *os.File, created, source os.FileInfo, want string) error {
+	check := func() error {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		return checkCreated(st, created)
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if want != "" {
+		got, err := digest(f)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return errors.New("destination SHA256 mismatch")
+		}
+		if err := check(); err != nil {
+			return err
 		}
 	}
-	if err != nil && created != nil {
-		if current, e := dir.Lstat(name); e == nil && os.SameFile(created, current) {
-			err = errors.Join(err, dir.Remove(name))
-		}
+	if a.setTimes == nil {
+		a.setTimes = setFileTimes
 	}
-	return err
+	return a.setTimes(f, source)
+}
+
+func setMtime(f *os.File, mtime time.Time) error {
+	tv := syscall.NsecToTimeval(mtime.Truncate(time.Microsecond).UnixNano())
+	return syscall.Futimes(int(f.Fd()), []syscall.Timeval{syscall.NsecToTimeval(time.Now().UnixNano()), tv})
 }
