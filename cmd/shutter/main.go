@@ -78,6 +78,7 @@ func sameShare(raw, from string) bool {
 type volume struct{ path, id string }
 
 type app struct {
+	pending  string
 	cfg      config
 	dir      string
 	card     func() (volume, error)

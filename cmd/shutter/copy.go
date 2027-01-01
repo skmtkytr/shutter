@@ -164,6 +164,7 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = dir.Close() }()
+	a.pending = a.pendingTime(it, hash)
 	name := filepath.Base(it.rel)
 	ext := filepath.Ext(name)
 	for i := 0; ; i++ {
@@ -175,7 +176,10 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 			return false, e
 		}
 		if got == hash && same() {
-			return false, clearPartial(dir, partName(name, hash), src)
+			if e := clearPartial(dir, partName(name, hash), src); e != nil {
+				return false, e
+			}
+			return false, a.resumeTimes(dir, name, it, hash)
 		}
 		if i > 0 {
 			return false, errors.New("conflict path occupied")
@@ -221,6 +225,9 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	if _, err = statCreated(dir, tmp, created); err != nil {
 		return false, err
 	}
+	if err = a.markPending(created); err != nil {
+		return false, err
+	}
 	if err = publish(dir, tmp, name); errors.Is(err, syscall.ENOTSUP) {
 		err = a.exclusiveCopy(dir, tmp, name, hash, it.info)
 	} else if err == nil {
@@ -234,13 +241,13 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 		return false, err
 	}
 	tmp = ""
-	if err = restoreFolderTimes(dir, filepath.Dir(it.src)); err != nil {
-		return false, fmt.Errorf("folder timestamps: %w", err)
+	if err = a.completeFolder(dir, it); err != nil {
+		return false, err
 	}
 	return true, nil
 }
 
-func restoreFolderTimes(dir *os.Root, source string) error {
+func (a app) restoreFolderTimes(dir *os.Root, source string) error {
 	original, err := os.Lstat(source)
 	if err != nil {
 		return err
@@ -252,7 +259,10 @@ func restoreFolderTimes(dir *os.Root, source string) error {
 	if err != nil {
 		return err
 	}
-	if err = errors.Join(setFileTimes(f, original), f.Close()); err != nil {
+	if a.setTimes == nil {
+		a.setTimes = setFileTimes
+	}
+	if err = errors.Join(a.setTimes(f, original), f.Close()); err != nil {
 		return err
 	}
 	st, err := dir.Stat(".")
@@ -300,6 +310,9 @@ func (a app) exclusiveCopy(dir *os.Root, tmp, name, want string, source os.FileI
 		return err
 	}
 	created, err := out.Stat()
+	if err == nil {
+		err = a.markPending(created)
+	}
 	if err == nil {
 		_, err = io.Copy(out, in)
 	}

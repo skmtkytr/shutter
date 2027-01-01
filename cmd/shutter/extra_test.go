@@ -222,3 +222,34 @@ func TestDirectoryTimeAfterLastWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryFolderTime(t *testing.T) {
+	d := t.TempDir()
+	root, err := os.OpenRoot(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	src := filepath.Join(d, "card", "A.JPG")
+	put(t, src, "photo")
+	want := setTestTime(t, filepath.Dir(src), 1600000000)
+	st, _ := os.Stat(src)
+	it := item{src, "photos/day/A.JPG", st}
+	a := app{dir: d, inspect: func(*os.File) error { return nil }}
+	a.setTimes = func(f *os.File, original os.FileInfo) error {
+		if original.IsDir() {
+			return errors.New("folder offline")
+		}
+		return setFileTimes(f, original)
+	}
+	for range 2 {
+		if _, err = a.save(root, it); err == nil {
+			t.Fatal("missing failure")
+		}
+	}
+	a.setTimes = nil
+	if _, err = a.save(root, it); err != nil {
+		t.Fatal(err)
+	}
+	checkTime(t, filepath.Join(d, "photos/day"), want)
+}
