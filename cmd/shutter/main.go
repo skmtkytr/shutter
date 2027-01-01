@@ -78,16 +78,21 @@ func sameShare(raw, from string) bool {
 type volume struct{ path, id string }
 
 type app struct {
-	pending  string
-	cfg      config
-	dir      string
-	card     func() (volume, error)
-	inspect  func(*os.File) error
-	setTimes func(*os.File, os.FileInfo) error
-	connect  func() error
-	exif     func(string) ([]byte, error)
-	eject    func(string) error
-	notify   func(string)
+	uuid       func(string) string
+	fullVerify bool
+	fat        bool
+	hashFile   func(*os.File) (string, error)
+	verified   *verification
+	pending    string
+	cfg        config
+	dir        string
+	card       func() (volume, error)
+	inspect    func(*os.File) error
+	setTimes   func(*os.File, os.FileInfo) error
+	connect    func() error
+	exif       func(string) ([]byte, error)
+	eject      func(string) error
+	notify     func(string)
 }
 
 func lock(dir string) (*os.File, error) {
@@ -138,6 +143,9 @@ func (a app) importCard(dry bool) (err error) {
 		}
 		report(state, p.Done, p.Total)
 		msg := fmt.Sprintf("%s 対象 %d 件、新規 %d 件", state, p.Total, p.Copied)
+		if p.Cached > 0 {
+			msg += fmt.Sprintf("、検証記録と一致 %d 件", p.Cached)
+		}
 		if dry {
 			fmt.Println("dry-run", msg)
 			return
@@ -151,26 +159,86 @@ func (a app) importCard(dry bool) (err error) {
 		return err
 	}
 	report("確認中", 0, 0)
-	items, err := a.scan(v.path, func(done, total int) { report("確認中", done, total) })
+	a.fat = fatCard(v.path)
+	next, path := a.catalog(v, dry)
+	if a.fullVerify {
+		a.cfg.Behavior.Verify = true
+		// Do not reuse old matches if this audit fails or is interrupted.
+		if path != "" {
+			if err = next.write(path); err != nil {
+				return fmt.Errorf("invalidate verification records: %w", err)
+			}
+		}
+	}
+	items, err := media(v.path)
 	if err != nil {
 		return err
 	}
-	if len(items) == 0 {
+	total := len(items)
+	if total == 0 {
 		return errors.New("no supported media")
 	}
-	if dry {
+	report("確認中", 0, total)
+	sides := make(map[string]sidecarStamp)
+	if path != "" {
 		for _, it := range items {
+			side, e := a.sidecarKey(it.src)
+			if e != nil {
+				return e
+			}
+			sides[it.src] = side
+		}
+	}
+	var root *os.Root
+	defer func() {
+		if root != nil {
+			_ = root.Close()
+		}
+	}()
+	if path != "" && !a.fullVerify {
+		if old := next.load(path); len(old) > 0 {
+			root, err = a.share()
+			if err != nil {
+				return err
+			}
+			err = a.hits(root, v.path, items, old, next, sides, func() {
+				p.Cached++
+				p.Done = p.Cached
+				if p.Cached%32 == 0 || p.Cached == total {
+					report("確認中", p.Cached, total)
+				}
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	misses := make([]item, 0, total-p.Cached)
+	for _, it := range items {
+		key, _ := filepath.Rel(v.path, it.src)
+		if _, ok := next.Files[key]; !ok {
+			misses = append(misses, it)
+		}
+	}
+	if err = a.scan(misses, func(i int) { report("確認中", p.Cached+i, total) }); err != nil {
+		return err
+	}
+	if dry {
+		for _, it := range misses {
 			fmt.Println(it.rel)
 		}
 		return nil
 	}
-	report("転送中", 0, len(items))
-	root, err := a.share()
-	if err != nil {
-		return err
+	report("転送中", p.Cached, total)
+	if root == nil {
+		root, err = a.share()
+		if err != nil {
+			return err
+		}
 	}
-	defer func() { _ = root.Close() }()
-	for _, it := range items {
+	for _, it := range misses {
+		var verified verification
+		a.verified = &verified
 		added, e := a.save(root, it)
 		if e != nil {
 			return fmt.Errorf("%s: %w", it.rel, e)
@@ -178,15 +246,28 @@ func (a app) importCard(dry bool) (err error) {
 		if added {
 			p.Copied++
 		}
-		report("転送中", p.Done+1, len(items))
+		if path != "" && verified.Path != "" {
+			side, e := a.sidecarKey(it.src)
+			if e != nil || side != sides[it.src] {
+				return errors.New("sidecar changed")
+			}
+			key, _ := filepath.Rel(v.path, it.src)
+			next.Files[key] = record{verified, it.rel, a.sourceStamp(it.info), side}
+		}
+		report("転送中", p.Done+1, total)
 	}
 	if err = a.check(root); err != nil {
 		return err
 	}
 	if a.cfg.Behavior.Eject {
 		current, e := a.card()
-		if e != nil || current != v || !unchanged(v.path, items) {
+		if e != nil || current != v || (path != "" && a.uuid(v.path) != next.UUID) || !unchanged(v.path, items) {
 			return errors.New("SD changed")
+		}
+	}
+	if path != "" {
+		if e := next.write(path); e != nil {
+			fmt.Fprintln(os.Stderr, "verification cache:", e)
 		}
 	}
 	if err = a.record(p.Total, p.Copied); err != nil {
@@ -224,9 +305,9 @@ func cli(args []string) error {
 		}
 		fmt.Print(string(b))
 		return e
-	case "doctor", "status", "import", "import --dry-run":
+	case "doctor", "status", "import", "import --dry-run", "import --full-verify":
 	default:
-		return errors.New("usage: shutter import [--dry-run] | doctor | status | history | menu")
+		return errors.New("usage: shutter import [--dry-run | --full-verify] | doctor | status | history | menu")
 	}
 	a, err := loadApp(dir)
 	if err != nil {
@@ -253,6 +334,7 @@ func cli(args []string) error {
 		}
 		return errors.Join(e, m)
 	}
+	a.fullVerify = cmd == "import --full-verify"
 	return a.run(cmd == "import --dry-run")
 }
 

@@ -80,6 +80,16 @@ func detect() (volume, error) {
 	return v, nil
 }
 
+var volumeID = regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$`)
+
+func mountedUUID(path string) string {
+	var info struct{ MountPoint, VolumeUUID string }
+	if plist(&info, "info", "-plist", path) != nil || info.MountPoint != path {
+		return ""
+	}
+	return strings.ToUpper(info.VolumeUUID)
+}
+
 func dependencies() error {
 	for _, name := range []string{"exiftool", "/usr/sbin/diskutil", "/usr/bin/plutil", "/usr/bin/osascript"} {
 		if _, err := exec.LookPath(name); err != nil {
@@ -94,7 +104,7 @@ func script(code, arg string) error {
 }
 
 func system(c config, dir string) app {
-	return app{cfg: c, dir: dir, card: detect,
+	return app{cfg: c, dir: dir, card: detect, uuid: mountedUUID,
 		inspect: func(f *os.File) error { return checkSMB(f, c) },
 		connect: func() error { return script("mount volume (item 1 of argv)", c.NAS.URL) },
 		notify: func(msg string) {

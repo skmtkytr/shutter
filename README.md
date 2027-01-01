@@ -1,13 +1,13 @@
 # shutter
 
-Import Sony photos and videos from your Mac’s built-in SD slot to an SMB share. Shutter sorts files by capture date, checks existing copies by SHA-256, and leaves the originals on the card. Run it from Terminal, open the menu bar panel, or enable automatic imports.
+Import Sony photos and videos from your Mac’s built-in SD slot to an SMB share. Shutter sorts files by capture date, remembers SHA-256 verified copies, and leaves the originals on the card. Run it from Terminal, open the menu bar panel, or enable automatic imports.
 
 ## Install
 
 Use [mise](https://mise.jdx.dev/) to install the prebuilt macOS release and ExifTool. The [public releases](https://github.com/skmtkytr/shutter/releases) include Apple silicon and Intel binaries. No GitHub login, token, or Go toolchain is required.
 
 ```sh
-MISE_USE_VERSIONS_HOST=false mise use -g github:skmtkytr/shutter@0.2.1 exiftool@13.72
+MISE_USE_VERSIONS_HOST=false mise use -g github:skmtkytr/shutter@0.3.0 exiftool@13.72
 ```
 
 The environment variable makes mise look up the release directly on GitHub for this command only. If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
@@ -76,7 +76,7 @@ The sample configuration enables verification, notifications, and automatic ejec
 
 ## Monitor progress
 
-The camera icon opens a panel with the current phase, processed and newly copied counts, the last import, and shortcuts to both destination folders in Finder. The progress bar tracks each phase separately. Processed counts include files skipped after verification.
+The camera icon opens a panel with the current phase, processed and newly copied counts, the last import, and shortcuts to both destination folders in Finder. The progress bar tracks each phase separately. Processed counts include verified copies that still match their recorded metadata. The panel shows how many files skipped a content read. The same count appears as `Cached` in `progress.json`.
 
 Starting the menu alone does not start an import. The menu and command line use the same lock, so only one import runs at a time. Closing the menu does not disable a separate LaunchAgent.
 
@@ -137,11 +137,19 @@ Shutter reads metadata in batches of up to 64 files. Sony XML sidecars help iden
 
 ### Existing backups and interruptions
 
-Shutter compares same-name files at the intended destination. It also checks older layouts that kept the original DCIM folder names or stored clips directly in the video folder. Matching content is skipped. Reading existing media over SMB can take time even when very little needs copying.
+Shutter compares same-name files at the intended destination. It also checks older layouts that kept the original DCIM folder names or stored clips directly in the video folder. Matching content is skipped. The first comparison reads both files and can take time over SMB.
 
 If the destination name is taken by different content, Shutter adds the SHA-256 digest to the new filename. Renaming or moving a backup can cause a later import to copy it again.
 
 On shares without exclusive rename support, Shutter creates the final file exclusively and verifies it after writing. The file may be visible while it is still being written. A disconnection or forced exit can leave a partial file. Keep the card, resolve the reported error, and run the import again.
+
+### Incremental verification
+
+By default, Shutter keeps a local record of SHA-256 matches in `~/.config/shutter/verified-<VOLUME-UUID>.json`. On later imports it checks the card path, configuration, video sidecar, and the actual backup path, including legacy folders and conflict suffixes. It compares sizes, modification times, file IDs and macOS change times. For FAT and exFAT cards it uses creation time instead of file IDs and change times, which may vary across mounts. On macOS it fetches backup attributes by directory where supported. Unchanged matches skip ExifTool and content reads on both drives. A new copy made with `verify = false` must pass a later SHA-256 comparison before it can be reused.
+
+Missing or changed files go through the normal import checks. A missing volume UUID or an unreadable or corrupt record forces a fresh scan. Dry runs ignore these records and leave them untouched.
+
+Metadata checks can miss changes that preserve all recorded attributes. Run `shutter import --full-verify` to read and compare media again, verify new copies even if verification is disabled in the configuration, and refresh the records after success. A full verification clears prior matches for the card before scanning. If it stops early, the next import performs a fresh scan.
 
 ### Timestamps
 

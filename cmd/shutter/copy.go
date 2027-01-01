@@ -55,20 +55,26 @@ func (a app) share() (*os.Root, error) {
 
 // Pin each directory before creating anything below it.
 func (a app) directory(root *os.Root, path string) (*os.Root, error) {
+	return a.openDirectory(root, path, true)
+}
+
+func (a app) openDirectory(root *os.Root, path string, create bool) (*os.Root, error) {
 	dir := root
 	for _, part := range strings.Split(path, "/") {
-		if err := dir.Mkdir(part, 0755); err != nil && !errors.Is(err, os.ErrExist) {
-			if dir != root {
-				_ = dir.Close()
+		if create {
+			if err := dir.Mkdir(part, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+				if dir != root {
+					_ = dir.Close()
+				}
+				return nil, err
 			}
-			return nil, err
 		}
 		st, err := dir.Lstat(part)
 		if err != nil || !st.IsDir() {
 			if dir != root {
 				_ = dir.Close()
 			}
-			return nil, errors.New("unsafe destination directory")
+			return nil, errors.Join(errors.New("unsafe destination directory"), err)
 		}
 		next, err := dir.OpenRoot(part)
 		if dir != root {
@@ -119,19 +125,65 @@ func clearPartial(dir *os.Root, tmp string, src *os.File) error {
 }
 
 func existing(dir *os.Root, name string) (string, error) {
+	hash, _, err := (app{}).checkedDigest(dir, name)
+	return hash, err
+}
+
+func (a app) fileDigest(f *os.File) (string, error) {
+	if a.hashFile != nil {
+		return a.hashFile(f)
+	}
+	return digest(f)
+}
+
+func (a app) checkedDigest(dir *os.Root, name string) (string, os.FileInfo, error) {
 	st, err := dir.Lstat(name)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return "", errors.New("unsafe destination file")
+		return "", nil, errors.New("unsafe destination file")
 	}
-	f, err := dir.Open(name)
+	return a.readDigest(dir, name, st)
+}
+
+func (a app) readDigest(dir *os.Root, name string, st os.FileInfo) (string, os.FileInfo, error) {
+	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return digest(f)
+	if a.inspect != nil {
+		if err = a.inspect(f); err != nil {
+			return "", nil, err
+		}
+	}
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(st, opened) {
+		return "", nil, errors.New("destination replaced")
+	}
+	// SMB can report a delayed timestamp update after closing the writer.
+	// Accept only a full read bracketed by two identical snapshots.
+	for attempt := 0; attempt < 2; attempt++ {
+		hash, err := a.fileDigest(f)
+		if err != nil {
+			return "", nil, err
+		}
+		now, err := dir.Lstat(name)
+		if err != nil || !os.SameFile(st, now) || st.Size() != now.Size() {
+			return "", nil, errors.New("destination changed")
+		}
+		if metadata(st) == metadata(now) {
+			return hash, now, nil
+		}
+		if attempt == 0 {
+			if _, err = f.Seek(0, io.SeekStart); err != nil {
+				return "", nil, err
+			}
+			st = now
+		}
+	}
+	return "", nil, errors.New("destination changed")
 }
 
 func (a app) save(root *os.Root, it item) (bool, error) {
@@ -147,7 +199,7 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	if !same() {
 		return false, errors.New("source changed")
 	}
-	hash, err := digest(src)
+	hash, err := a.fileDigest(src)
 	if err != nil {
 		return false, err
 	}
@@ -168,7 +220,7 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	name := filepath.Base(it.rel)
 	ext := filepath.Ext(name)
 	for i := 0; ; i++ {
-		got, e := existing(dir, name)
+		got, st, e := a.checkedDigest(dir, name)
 		if errors.Is(e, os.ErrNotExist) {
 			break
 		}
@@ -179,7 +231,13 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 			if e := clearPartial(dir, partName(name, hash), src); e != nil {
 				return false, e
 			}
-			return false, a.resumeTimes(dir, name, it, hash)
+			if e := a.resumeTimes(dir, name, it, hash); e != nil {
+				return false, e
+			}
+			if a.verified != nil {
+				*a.verified = verification{filepath.Join(filepath.Dir(it.rel), name), hash, metadata(st)}
+			}
+			return false, nil
 		}
 		if i > 0 {
 			return false, errors.New("conflict path occupied")
@@ -243,6 +301,10 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	tmp = ""
 	if err = a.completeFolder(dir, it); err != nil {
 		return false, err
+	}
+	if a.verified != nil && a.cfg.Behavior.Verify {
+		a.verified.Path = filepath.Join(filepath.Dir(it.rel), name)
+		a.verified.SHA256 = hash
 	}
 	return true, nil
 }
@@ -385,6 +447,9 @@ func (a app) finishCopy(dir *os.Root, name string, created, source os.FileInfo, 
 	if st.ModTime().UnixMicro() != source.ModTime().UnixMicro() {
 		return fmt.Errorf("mtime mismatch: got %v, want %v", st.ModTime(), source.ModTime())
 	}
+	if a.verified != nil {
+		a.verified.Target = metadata(st)
+	}
 	return nil
 }
 
@@ -400,7 +465,7 @@ func (a app) verifyAndSetTimes(f *os.File, created, source os.FileInfo, want str
 		return err
 	}
 	if want != "" {
-		got, err := digest(f)
+		got, err := a.fileDigest(f)
 		if err != nil {
 			return err
 		}

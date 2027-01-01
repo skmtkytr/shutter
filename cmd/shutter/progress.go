@@ -12,13 +12,17 @@ import (
 )
 
 type progress struct {
-	State, Reason       string
-	Done, Total, Copied int
-	PID                 int
+	State, Reason               string
+	Done, Total, Copied, Cached int
+	PID                         int
 }
 
 func (p progress) write(dir string) error {
-	f, err := os.CreateTemp(dir, ".progress-*")
+	return writeJSON(filepath.Join(dir, "progress.json"), p)
+}
+
+func writeJSON(path string, p any) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
 	if err != nil {
 		return err
 	}
@@ -30,7 +34,7 @@ func (p progress) write(dir string) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, "progress.json"))
+	return os.Rename(f.Name(), path)
 }
 
 func readProgress(dir string) progress {
