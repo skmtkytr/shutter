@@ -3,23 +3,39 @@
 macOS の内蔵 SD スロットから Sony の静止画と動画を SMB 共有へコピーする CLI。
 SD のデータは削除しません。
 
-## 設定と実行
+## Mac での導入と初回の取り込み
 
-GitHub の非公開リリースを読めるアカウントで gh にログインし、次のコマンドで導入します。
+### 1. インストール
+
+mise が使えるターミナルで、Mac 用のビルド済みバイナリと ExifTool をインストールします。GitHub へのログインもトークンも不要です。
 
 ```sh
-GITHUB_TOKEN="$(gh auth token)" mise use -g github:skmtkytr/shutter@0.2.1 exiftool@13.72
+MISE_USE_VERSIONS_HOST=false mise use -g github:skmtkytr/shutter@0.2.1 exiftool@13.72
 ```
 
-`~/.config/shutter/config.toml` の例です。Finder で共有に一度接続し、認証情報をキーチェーンに保存してください。URL とマウント先は実際の接続に合わせます。
+このコマンドでは配布バージョンを GitHub に直接問い合わせます。環境変数の指定はこのインストールにだけ適用されます。
 
-```toml
+### 2. Finder で SMB 共有に接続
+
+Finder で ⌘K を押し、`smb://example._smb._tcp.local/share` の `example` をサーバー名、`share` を共有名に置き換えて接続します。パスワードはキーチェーンに保存してください。
+
+### 3. 設定ファイルを作成
+
+次のブロックをまとめてターミナルに貼り付けます。既存の設定ファイルは上書きしません。
+
+```sh
+(
+umask 077
+mkdir -p ~/.config/shutter
+config=~/.config/shutter/config.toml
+if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+  cat > "$config" <<'TOML'
 [camera]
 models = ["ILCE-7CM2"]
 
 [nas]
-url = "smb://camera._smb._tcp.local/media"
-mountpoint = "/Volumes/media"
+url = "smb://example._smb._tcp.local/share"
+mountpoint = "/Volumes/share"
 
 [import]
 photos = "photos"
@@ -30,17 +46,34 @@ date_format = "20060102"
 verify = true
 auto_eject = true
 notify = true
+TOML
+fi
+)
 ```
 
-- `shutter doctor` で設定、依存コマンド、SD、マウント済み共有を確認します。
-- `shutter import --dry-run` はカードから候補を読みます。NAS への接続、書き込み、取り出しは行いません。
-- `shutter import` で取り込みます。LaunchAgent からも同じコマンドを呼び出します。
-- `shutter status` は現在の接続状態、`shutter history` は取り込み履歴を表示します。
+`open -e ~/.config/shutter/config.toml` で開き、`models` をカメラの型番、`url` を Finder で使った URL、`mountpoint` を接続先のパス（通常は `/Volumes/共有名`）に変更して保存します。
+
+### 4. 確認して取り込む
+
+Mac の内蔵スロットに SD カードを挿し、順に実行します。
+
+```sh
+shutter doctor
+shutter import --dry-run
+```
+
+`doctor` で設定・必要なツール・SD カード・SMB 接続を確認し、`--dry-run` でコピーせずに対象ファイルを確認します。問題がなければ、次のどちらかで取り込みます。
+
+- メニューバーからは `shutter menu` を起動し、カメラアイコンから「今すぐ取り込む」を選びます。
+- ターミナルから手動で取り込むには `shutter import` を実行します。
+
+自動取り込みは任意です。インストールだけでは有効になりません。手動での動作を確認してから、下の「自動取り込みを有効にする」に進んでください。
+
+`shutter status` で接続状態、`shutter history` で取り込み履歴を確認できます。
 
 ## メニューバーから取り込む
 
-macOS で cgo を有効にしてビルドした同じバイナリで `shutter menu` を実行します。
-Dock には表示されません。メニューバーのカメラをクリックすると、確認中・転送中の進捗、完了または保留の理由、直近の取り込み履歴が表示されます。
+`shutter menu` は Dock には表示されません。メニューバーのカメラをクリックすると、確認中・転送中の進捗、完了または保留の理由、直近の取り込み履歴が表示されます。
 進捗バーは確認と転送の各工程で処理した件数を示します。転送の処理済み件数にはスキップ分も含みます。
 
 「今すぐ取り込む」は `shutter import` と同じロックを使います。メニューの起動だけでは取り込みは始まりません。
@@ -49,6 +82,46 @@ Dock には表示されません。メニューバーのカメラをクリック
 
 取り込み処理は `~/.config/shutter/progress.json` を一時ファイルからの置き換えで更新します。
 カードがないときは前回の結果を残します。`--dry-run` は進捗も履歴も書き込みません。
+
+## 自動取り込みを有効にする（任意）
+
+次の例はログイン中の Mac で、ボリュームのマウント時と5分ごとに `shutter import` を起動します。設定例のままでは、取り込みに成功するとカードを自動で取り出します。初回に macOS がリムーバブルボリュームやネットワークボリュームへのアクセスを求めた場合は、対象を確認してください。
+
+既に同じ用途の LaunchAgent がある場合は追加不要です。次のブロックは zsh で実行します。
+
+```zsh
+(
+  set -eu
+  label=com.skmtkytr.shutter
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  if [[ -e "$plist" || -L "$plist" ]]; then
+    echo "既存の設定を確認してください: $plist"
+    exit 1
+  fi
+  bin=$(whence -p mise)
+  plutil -create xml1 "$plist"
+  plutil -insert Label -string "$label" "$plist"
+  plutil -insert ProgramArguments -json '["exec","--","shutter","import"]' "$plist"
+  plutil -insert ProgramArguments.0 -string "$bin" "$plist"
+  plutil -insert WorkingDirectory -string "$HOME" "$plist"
+  plutil -insert EnvironmentVariables -json '{"MISE_AUTO_INSTALL":"false","MISE_EXEC_AUTO_INSTALL":"false"}' "$plist"
+  plutil -insert StartOnMount -bool YES "$plist"
+  plutil -insert StartInterval -integer 300 "$plist"
+  plutil -insert StandardErrorPath -string "$HOME/Library/Logs/shutter.log" "$plist"
+  plutil -lint "$plist"
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+)
+```
+
+メニューは別途 `shutter menu` で開きます。取り込み中は SD カードを抜かないでください。保留時はメニューまたは `~/Library/Logs/shutter.log` を確認します。
+
+上の例で作成した自動取り込みを停止するには、取り込みが終了してから次のコマンドを実行します。設定はホームディレクトリに退避します。
+
+```zsh
+launchctl bootout "gui/$(id -u)/com.skmtkytr.shutter" &&
+  mv -i ~/Library/LaunchAgents/com.skmtkytr.shutter.plist ~/
+```
 
 ## 取り込みの範囲
 
