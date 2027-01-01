@@ -1,0 +1,20 @@
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+exiftool = "13.72"
+
+[tasks.build]
+run = "go build -trimpath -o bin/shutter ./cmd/shutter"
+
+[tasks.test]
+run = "go test -race ./..."
+
+[tasks.lint]
+run = """
+test -z "$(gofmt -l cmd)"
+go vet ./...
+golangci-lint run
+"""
+
+[tasks.check]
+depends = ["lint", "test", "build"]
