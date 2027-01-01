@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 func readExif(paths []string) ([]byte, error) {
@@ -52,12 +51,17 @@ func metadataBatch(items []item) (func(string) ([]byte, error), error) {
 }
 
 // Older imports used the camera's DCIM directory or a flat video folder.
-func (a app) legacyMatch(root *os.Root, it item, want string) (bool, error) {
+func (a app) legacyPath(it item) string {
 	base := filepath.Base(it.src)
 	rel := filepath.Join(a.cfg.Import.Photos, filepath.Base(filepath.Dir(it.src)), base)
 	if strings.EqualFold(filepath.Ext(base), ".MP4") {
 		rel = filepath.Join(a.cfg.Import.Videos, base)
 	}
+	return rel
+}
+
+func (a app) legacyMatch(root *os.Root, it item, want string) (bool, error) {
+	rel := a.legacyPath(it)
 	if rel == it.rel || !local(rel) || a.cfg.Import.Photos == "" || a.cfg.Import.Videos == "" {
 		return false, nil
 	}
@@ -88,24 +92,12 @@ func (a app) legacyMatch(root *os.Root, it item, want string) (bool, error) {
 	if st.Size() != it.info.Size() {
 		return false, nil
 	}
-	f, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	got, now, e := a.readDigest(root, rel, st)
 	if e != nil {
 		return false, e
 	}
-	defer func() { _ = f.Close() }()
-	if e = a.inspect(f); e != nil {
-		return false, e
-	}
-	got, e := digest(f)
-	if e != nil {
-		return false, e
-	}
-	now, e := root.Lstat(rel)
-	if e != nil {
-		return false, e
-	}
-	if !os.SameFile(st, now) || st.Size() != now.Size() || !st.ModTime().Equal(now.ModTime()) {
-		return false, errors.New("legacy file changed")
+	if got == want && a.verified != nil {
+		*a.verified = verification{rel, want, metadata(now)}
 	}
 	return got == want, nil
 }

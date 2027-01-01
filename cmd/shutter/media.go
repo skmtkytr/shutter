@@ -30,6 +30,8 @@ type sidecar struct {
 	} `xml:"CreationDate"`
 }
 
+var sidecarSuffixes = []string{"M01.XML", "M01.xml", ".XML", ".xml"}
+
 func (a app) capture(path string, video bool) (time.Time, error) {
 	var zero time.Time
 	data, err := a.exif(path)
@@ -43,16 +45,12 @@ func (a app) capture(path string, video bool) (time.Time, error) {
 	t := rows[0]
 	var x sidecar
 	if video {
-		base := strings.TrimSuffix(path, filepath.Ext(path))
-		for _, suffix := range []string{"M01.XML", "M01.xml", ".XML", ".xml"} {
-			p := base + suffix
-			info, e := os.Lstat(p)
-			if errors.Is(e, os.ErrNotExist) {
-				continue
-			}
-			if e != nil || !info.Mode().IsRegular() || info.Size() > 8<<20 {
-				return zero, errors.New("unsafe sidecar")
-			}
+		side, e := a.sidecarKey(path)
+		if e != nil {
+			return zero, e
+		}
+		if side.Suffix != "" {
+			p := strings.TrimSuffix(path, filepath.Ext(path)) + side.Suffix
 			b, e := os.ReadFile(p)
 			if e != nil {
 				return zero, e
@@ -69,7 +67,6 @@ func (a app) capture(path string, video bool) (time.Time, error) {
 			if t.Model == "" {
 				t.Model = x.Device.Model
 			}
-			break
 		}
 	}
 	if t.Make != "" && !strings.EqualFold(t.Make, "Sony") {
@@ -167,18 +164,15 @@ func media(root string) ([]item, error) {
 	return items, nil
 }
 
-func (a app) scan(root string, checked func(int, int)) ([]item, error) {
-	items, err := media(root)
-	if err != nil {
-		return nil, err
-	}
+func (a app) scan(items []item, checked func(int)) error {
+	var err error
 	batch := a.exif == nil
 	for i, it := range items {
-		checked(i, len(items))
+		checked(i)
 		if batch && i%64 == 0 {
 			a.exif, err = metadataBatch(items[i:min(i+64, len(items))])
 			if err != nil {
-				return items, err
+				return err
 			}
 		}
 
@@ -189,15 +183,15 @@ func (a app) scan(root string, checked func(int, int)) ([]item, error) {
 		}
 		dt, e := a.capture(it.src, video)
 		if e != nil {
-			return items, fmt.Errorf("%s: %w", filepath.Base(it.src), e)
+			return fmt.Errorf("%s: %w", filepath.Base(it.src), e)
 		}
 		day := dt.Format(a.cfg.Import.Layout)
 		if !local(day) {
-			return items, errors.New("unsafe date path")
+			return errors.New("unsafe date path")
 		}
 		items[i].rel = filepath.Join(dest, day, filepath.Base(it.src))
 	}
-	return items, nil
+	return nil
 }
 
 func unchanged(root string, items []item) bool {
@@ -214,7 +208,7 @@ func unchanged(root string, items []item) bool {
 }
 
 func (it item) matches(st fs.FileInfo) bool {
-	return os.SameFile(st, it.info) && st.Size() == it.info.Size() && st.ModTime().Equal(it.info.ModTime())
+	return os.SameFile(st, it.info) && metadata(st) == metadata(it.info)
 }
 
 func cleanPath(path string) error {

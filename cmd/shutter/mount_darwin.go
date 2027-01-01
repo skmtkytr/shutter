@@ -35,3 +35,21 @@ func checkDevice(path, id string) error {
 	}
 	return nil
 }
+
+func changeTime(st os.FileInfo) int64 {
+	return st.Sys().(*syscall.Stat_t).Ctimespec.Nano()
+}
+
+func fatCard(path string) bool {
+	var fs syscall.Statfs_t
+	if syscall.Statfs(path, &fs) != nil {
+		return false
+	}
+	switch field(fs.Fstypename[:]) {
+	case "msdos", "exfat":
+		return true
+	}
+	return false
+}
+
+func birthNS(st os.FileInfo) int64 { return st.Sys().(*syscall.Stat_t).Birthtimespec.Nano() }

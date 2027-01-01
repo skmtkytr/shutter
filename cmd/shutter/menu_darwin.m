@@ -109,6 +109,11 @@
                 }
                 NSString *detail = snapshot[@"Reason"];
                 if (!detail.length && active) detail = [phase isEqual:@"確認中"] ? @"機種と撮影日を確認しています。" : @"保存済みのファイルも照合しています。\n完了するまでカードを抜かないでください。";
+                NSInteger cached = [snapshot[@"Cached"] integerValue];
+                if (cached && ![phase isEqual:@"保留"]) {
+                    detail = [NSString stringWithFormat:@"照合済み %ld 件は再読み込みを省略しました。%@", (long)cached,
+                              active ? @"\n完了するまでカードを抜かないでください。" : @""];
+                }
                 reason.textColor = [phase isEqual:@"保留"] ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
                 reason.stringValue = reason.toolTip = detail;
                 history.stringValue = snapshot[@"History"];
