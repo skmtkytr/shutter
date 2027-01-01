@@ -7,10 +7,12 @@ Import Sony photos and videos from your Mac’s built-in SD slot to an SMB share
 Use [mise](https://mise.jdx.dev/) to install the prebuilt macOS release and ExifTool. The [public releases](https://github.com/skmtkytr/shutter/releases) include Apple silicon and Intel binaries. No GitHub login, token, or Go toolchain is required.
 
 ```sh
-MISE_USE_VERSIONS_HOST=false mise use -g github:skmtkytr/shutter@0.3.0 exiftool@13.72
+mise use -g github:skmtkytr/shutter@0.3.0 exiftool@13.72
 ```
 
-The environment variable makes mise look up the release directly on GitHub for this command only. If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
+If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.3.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
+
+If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
 
 ## First import
 
