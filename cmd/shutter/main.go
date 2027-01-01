@@ -159,6 +159,17 @@ func (a app) importCard(dry bool) (err error) {
 		return err
 	}
 	report("確認中", 0, 0)
+	a.fat = fatCard(v.path)
+	next, path := a.catalog(v, dry)
+	if a.fullVerify {
+		a.cfg.Behavior.Verify = true
+		// Do not reuse old matches if this audit fails or is interrupted.
+		if path != "" {
+			if err = next.write(path); err != nil {
+				return fmt.Errorf("invalidate verification records: %w", err)
+			}
+		}
+	}
 	items, err := media(v.path)
 	if err != nil {
 		return err
@@ -168,11 +179,6 @@ func (a app) importCard(dry bool) (err error) {
 		return errors.New("no supported media")
 	}
 	report("確認中", 0, total)
-	a.fat = fatCard(v.path)
-	next, path := a.catalog(v, dry)
-	if a.fullVerify {
-		a.cfg.Behavior.Verify = true
-	}
 	sides := make(map[string]sidecarStamp)
 	if path != "" {
 		for _, it := range items {

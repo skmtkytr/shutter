@@ -162,15 +162,28 @@ func (a app) readDigest(dir *os.Root, name string, st os.FileInfo) (string, os.F
 	if err != nil || !os.SameFile(st, opened) {
 		return "", nil, errors.New("destination replaced")
 	}
-	hash, err := a.fileDigest(f)
-	if err != nil {
-		return "", nil, err
+	// SMB can report a delayed timestamp update after closing the writer.
+	// Accept only a full read bracketed by two identical snapshots.
+	for attempt := 0; attempt < 2; attempt++ {
+		hash, err := a.fileDigest(f)
+		if err != nil {
+			return "", nil, err
+		}
+		now, err := dir.Lstat(name)
+		if err != nil || !os.SameFile(st, now) || st.Size() != now.Size() {
+			return "", nil, errors.New("destination changed")
+		}
+		if metadata(st) == metadata(now) {
+			return hash, now, nil
+		}
+		if attempt == 0 {
+			if _, err = f.Seek(0, io.SeekStart); err != nil {
+				return "", nil, err
+			}
+			st = now
+		}
 	}
-	now, err := dir.Lstat(name)
-	if err != nil || !os.SameFile(st, now) || metadata(st) != metadata(now) {
-		return "", nil, errors.New("destination changed")
-	}
-	return hash, now, nil
+	return "", nil, errors.New("destination changed")
 }
 
 func (a app) save(root *os.Root, it item) (bool, error) {

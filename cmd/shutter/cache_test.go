@@ -208,3 +208,45 @@ func TestReplacedWithSameSizeAndTime(t *testing.T) {
 		run(false, 1, 1)
 	}
 }
+
+func TestFullVerifyFailureInvalidatesPriorMatches(t *testing.T) {
+	a, _, _, run := cacheFixture(t)
+	run(false, 1, 1)
+	run(false, 0, 0)
+	a.fullVerify = true
+	exif := a.exif
+	a.exif = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	if err := a.run(false); err == nil {
+		t.Fatal("expected metadata error")
+	}
+	a.exif = exif
+	a.fullVerify = false
+	run(false, 1, 1)
+	run(false, 0, 0)
+}
+
+func TestSMBDelayedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "part")
+	put(t, p, "data")
+	root, e := os.OpenRoot(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = root.Close() }()
+	for _, unstable := range []bool{false, true} {
+		setTestTime(t, p, 1600000000)
+		reads := 0
+		a := app{hashFile: func(f *os.File) (string, error) {
+			reads++
+			if reads == 1 || unstable {
+				setTestTime(t, p, int64(1600000000+reads))
+			}
+			return digest(f)
+		}}
+		_, _, err := a.checkedDigest(root, "part")
+		if reads != 2 || (err != nil) != unstable {
+			t.Fatalf("reads %d unstable %t: %v", reads, unstable, err)
+		}
+	}
+}

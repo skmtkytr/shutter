@@ -149,7 +149,7 @@ By default, Shutter keeps a local record of SHA-256 matches in `~/.config/shutte
 
 Missing or changed files go through the normal import checks. A missing volume UUID or an unreadable or corrupt record forces a fresh scan. Dry runs ignore these records and leave them untouched.
 
-Metadata checks can miss changes that preserve all recorded attributes. Run `shutter import --full-verify` to read and compare media again, verify new copies even if verification is disabled in the configuration, and refresh the records after success.
+Metadata checks can miss changes that preserve all recorded attributes. Run `shutter import --full-verify` to read and compare media again, verify new copies even if verification is disabled in the configuration, and refresh the records after success. A full verification clears prior matches for the card before scanning. If it stops early, the next import performs a fresh scan.
 
 ### Timestamps
 
