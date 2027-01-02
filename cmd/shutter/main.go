@@ -23,6 +23,7 @@ type config struct {
 	}
 	Behavior struct {
 		Verify, Notify bool
+		Stage          bool `toml:"stage,omitempty" json:"-"`
 		Eject          bool `toml:"auto_eject"`
 	}
 }
@@ -78,6 +79,9 @@ func sameShare(raw, from string) bool {
 type volume struct{ path, id string }
 
 type app struct {
+	stageDir   string
+	freeBytes  func(string) (int64, error)
+	staged     *queuedFile
 	meter      *transferMeter
 	uuid       func(string) string
 	fullVerify bool
@@ -139,8 +143,12 @@ func (a app) importCard(dry bool) (err error) {
 		},
 	}
 	a.meter = p
+	staged := false
 	defer func() {
 		state := "完了"
+		if staged {
+			state = "SD取込済み"
+		}
 		if err != nil {
 			state = "保留"
 			p.Reason = err.Error()
@@ -148,8 +156,12 @@ func (a app) importCard(dry bool) (err error) {
 		p.clearPass()
 		p.batchEnd = time.Time{}
 		p.State = state
+		p.Ejected = err == nil && !dry && a.cfg.Behavior.Eject
 		p.report(true)
 		msg := fmt.Sprintf("%s 対象 %d 件、新規 %d 件", state, p.Total, p.Copied)
+		if staged && err == nil && a.cfg.Behavior.Eject {
+			msg += "、SD取り出し済み"
+		}
 		if p.Cached > 0 {
 			msg += fmt.Sprintf("、検証記録と一致 %d 件", p.Cached)
 		}
@@ -169,6 +181,19 @@ func (a app) importCard(dry bool) (err error) {
 	p.report(true)
 	a.fat = fatCard(v.path)
 	next, path := a.catalog(v, dry)
+	stage := a.cfg.Behavior.Stage && !dry && !a.fullVerify
+	if !dry && a.stageDir != "" {
+		if err = prepareStage(a.stageDir); err != nil {
+			return err
+		}
+		if !stage {
+			writer, e := lock(a.stageDir)
+			if e != nil {
+				return e
+			}
+			defer func() { _ = writer.Close() }()
+		}
+	}
 	if a.fullVerify {
 		a.cfg.Behavior.Verify = true
 		// Do not reuse old matches if this audit fails or is interrupted.
@@ -192,7 +217,7 @@ func (a app) importCard(dry bool) (err error) {
 	}
 	p.report(true)
 	sides := make(map[string]sidecarStamp)
-	if path != "" {
+	if path != "" || stage {
 		for _, it := range items {
 			side, e := a.sidecarKey(it.src)
 			if e != nil {
@@ -200,6 +225,18 @@ func (a app) importCard(dry bool) (err error) {
 			}
 			sides[it.src] = side
 		}
+	}
+	if stage {
+		staged, err = a.stage(v, items, next, path, sides)
+		if staged || err != nil {
+			return err
+		}
+		writer, e := lock(a.stageDir)
+		if e != nil {
+			return e
+		}
+		defer func() { _ = writer.Close() }()
+		a.cfg.Behavior.Verify = true
 	}
 	var root *os.Root
 	defer func() {
@@ -337,13 +374,16 @@ func cli(args []string) error {
 		}
 		fmt.Print(string(b))
 		return e
-	case "doctor", "status", "import", "import --dry-run", "import --full-verify":
+	case "upload", "doctor", "status", "import", "import --dry-run", "import --full-verify":
 	default:
-		return errors.New("usage: shutter import [--dry-run | --full-verify] | doctor | status | history | menu")
+		return errors.New("usage: shutter import [--dry-run | --full-verify] | upload | doctor | status | history | menu")
 	}
 	a, err := loadApp(dir)
 	if err != nil {
 		return err
+	}
+	if cmd == "upload" {
+		return a.upload()
 	}
 	if cmd == "doctor" || cmd == "status" {
 		if cmd == "doctor" {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+
 	"regexp"
 	"strings"
 )
@@ -104,7 +105,7 @@ func script(code, arg string) error {
 }
 
 func system(c config, dir string) app {
-	return app{cfg: c, dir: dir, card: detect, uuid: mountedUUID,
+	return app{stageDir: supportDir(dir), cfg: c, dir: dir, card: detect, uuid: mountedUUID,
 		inspect: func(f *os.File) error { return checkSMB(f, c) },
 		connect: func() error { return script("mount volume (item 1 of argv)", c.NAS.URL) },
 		notify: func(msg string) {

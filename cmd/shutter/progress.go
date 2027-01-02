@@ -12,6 +12,7 @@ import (
 )
 
 type progress struct {
+	Local, Ejected bool
 	Transfer
 	State, Reason               string
 	Done, Total, Copied, Cached int
@@ -39,8 +40,12 @@ func writeJSON(path string, p any) error {
 }
 
 func readProgress(dir string) progress {
+	return readJobProgress(filepath.Join(dir, "progress.json"), dir)
+}
+
+func readJobProgress(path, dir string) progress {
 	var p progress
-	b, err := os.ReadFile(filepath.Join(dir, "progress.json"))
+	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return progress{State: "待機中"}
 	}

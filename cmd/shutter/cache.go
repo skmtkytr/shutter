@@ -54,7 +54,9 @@ func (a app) catalog(v volume, dry bool) (catalog, string) {
 	if dry || a.uuid == nil {
 		return catalog{}, ""
 	}
-	id := a.uuid(v.path)
+	return a.catalogFor(a.uuid(v.path))
+}
+func (a app) catalogFor(id string) (catalog, string) {
 	if !volumeID.MatchString(id) || id == "00000000-0000-0000-0000-000000000000" {
 		return catalog{}, ""
 	}
@@ -83,6 +85,7 @@ func (c catalog) load(path string) map[string]record {
 		json.Unmarshal(doc.Data, &old) != nil || old.UUID != c.UUID {
 		return nil
 	}
+	old.Config.Behavior.Stage = c.Config.Behavior.Stage
 	hadLuna := slices.Contains(old.Config.Camera.Models, lunaModel)
 	if !reflect.DeepEqual(old.Config, c.Config) {
 		models := c.Config.Camera.Models
