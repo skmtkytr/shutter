@@ -78,6 +78,7 @@ func sameShare(raw, from string) bool {
 type volume struct{ path, id string }
 
 type app struct {
+	meter      *transferMeter
 	uuid       func(string) string
 	fullVerify bool
 	fat        bool
@@ -126,22 +127,28 @@ func (a app) importCard(dry bool) (err error) {
 	if errors.Is(err, errNoCard) {
 		return err
 	}
-	p := progress{PID: os.Getpid()}
-	report := func(state string, done, total int) {
-		p.State, p.Done, p.Total = state, done, total
-		if !dry {
-			if e := p.write(a.dir); e != nil {
-				fmt.Fprintln(os.Stderr, "progress:", e)
+	p := &transferMeter{
+		progress: progress{PID: os.Getpid()},
+		now:      time.Now,
+		emit: func(snapshot progress) {
+			if !dry {
+				if e := snapshot.write(a.dir); e != nil {
+					fmt.Fprintln(os.Stderr, "progress:", e)
+				}
 			}
-		}
+		},
 	}
+	a.meter = p
 	defer func() {
 		state := "完了"
 		if err != nil {
 			state = "保留"
 			p.Reason = err.Error()
 		}
-		report(state, p.Done, p.Total)
+		p.clearPass()
+		p.batchEnd = time.Time{}
+		p.State = state
+		p.report(true)
 		msg := fmt.Sprintf("%s 対象 %d 件、新規 %d 件", state, p.Total, p.Copied)
 		if p.Cached > 0 {
 			msg += fmt.Sprintf("、検証記録と一致 %d 件", p.Cached)
@@ -158,7 +165,8 @@ func (a app) importCard(dry bool) (err error) {
 	if err != nil {
 		return err
 	}
-	report("確認中", 0, 0)
+	p.State = "確認中"
+	p.report(true)
 	a.fat = fatCard(v.path)
 	next, path := a.catalog(v, dry)
 	if a.fullVerify {
@@ -178,7 +186,11 @@ func (a app) importCard(dry bool) (err error) {
 	if total == 0 {
 		return errors.New("no supported media")
 	}
-	report("確認中", 0, total)
+	p.Total = total
+	for _, it := range items {
+		p.TotalBytes += it.info.Size()
+	}
+	p.report(true)
 	sides := make(map[string]sidecarStamp)
 	if path != "" {
 		for _, it := range items {
@@ -201,12 +213,11 @@ func (a app) importCard(dry bool) (err error) {
 			if err != nil {
 				return err
 			}
-			err = a.hits(root, v.path, items, old, next, sides, func() {
+			err = a.hits(root, v.path, items, old, next, sides, func(size int64) {
 				p.Cached++
 				p.Done = p.Cached
-				if p.Cached%32 == 0 || p.Cached == total {
-					report("確認中", p.Cached, total)
-				}
+				p.CompletedBytes += size
+				p.report(false)
 			})
 			if err != nil {
 				return err
@@ -220,7 +231,11 @@ func (a app) importCard(dry bool) (err error) {
 			misses = append(misses, it)
 		}
 	}
-	if err = a.scan(misses, func(i int) { report("確認中", p.Cached+i, total) }); err != nil {
+	if err = a.scan(misses, func(i int) {
+		p.Done = p.Cached + i
+		p.FileName = filepath.Base(misses[i].src)
+		p.report(i < 2)
+	}); err != nil {
 		return err
 	}
 	if dry {
@@ -229,15 +244,19 @@ func (a app) importCard(dry bool) (err error) {
 		}
 		return nil
 	}
-	report("転送中", p.Cached, total)
+	p.clearPass()
+	p.State, p.Done = "転送中", p.Cached
+	p.report(true)
 	if root == nil {
 		root, err = a.share()
 		if err != nil {
 			return err
 		}
 	}
+	p.startBatch(p.now())
 	newFiles := make(map[string][]string)
 	for _, it := range misses {
+		p.FileName = filepath.Base(it.src)
 		var verified verification
 		a.verified = &verified
 		added, e := a.save(root, it)
@@ -259,8 +278,13 @@ func (a app) importCard(dry bool) (err error) {
 				newFiles[parent] = append(newFiles[parent], key)
 			}
 		}
-		report("転送中", p.Done+1, total)
+		p.Done++
+		p.CompletedBytes += it.info.Size()
+		p.completedAt(p.now())
+		p.clearPass()
 	}
+	p.Phase = "最終照合"
+	p.report(true)
 	a.refreshPublished(root, next, newFiles)
 	if err = a.check(root); err != nil {
 		return err
@@ -280,6 +304,8 @@ func (a app) importCard(dry bool) (err error) {
 		return err
 	}
 	if a.cfg.Behavior.Eject {
+		p.Phase = "取り出し"
+		p.report(true)
 		return a.eject(v.id)
 	}
 	return nil

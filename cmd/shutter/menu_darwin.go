@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -36,10 +37,13 @@ func menu(dir string) error {
 //export shutterSnapshot
 func shutterSnapshot(path *C.char) *C.char {
 	dir := C.GoString(path)
+	now := time.Now()
+	p := withLiveTransfer(readProgress(dir), dir, now)
 	data, _ := json.Marshal(struct {
 		progress
 		History string
-	}{readProgress(dir), lastHistory(dir)})
+		Display transferDisplay
+	}{p, lastHistory(dir), display(p, now)})
 	return C.CString(string(data))
 }
 

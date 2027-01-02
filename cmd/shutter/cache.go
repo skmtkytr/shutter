@@ -162,7 +162,7 @@ func (a app) candidate(it item, r record, side sidecarStamp) bool {
 }
 
 // Check one pinned directory at a time, using bulk attributes when available.
-func (a app) hits(root *os.Root, card string, items []item, old map[string]record, next catalog, sides map[string]sidecarStamp, hit func()) error {
+func (a app) hits(root *os.Root, card string, items []item, old map[string]record, next catalog, sides map[string]sidecarStamp, hit func(int64)) error {
 	groups := make(map[string][]string)
 	for _, it := range items {
 		key, _ := filepath.Rel(card, it.src)
@@ -193,7 +193,7 @@ func (a app) hits(root *os.Root, card string, items []item, old map[string]recor
 			}
 			if present && actual == r.Target {
 				next.Files[key] = r
-				hit()
+				hit(r.Source.Size)
 			}
 		}
 		_ = dir.Close()

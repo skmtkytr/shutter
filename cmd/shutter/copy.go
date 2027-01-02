@@ -93,8 +93,12 @@ func (a app) openDirectory(root *os.Root, path string, create bool) (*os.Root, e
 }
 
 func digest(f io.Reader) (string, error) {
+	return (app{}).digest(f)
+}
+
+func (a app) digest(f io.Reader) (string, error) {
 	h := sha256.New()
-	_, err := io.Copy(h, f)
+	_, err := a.meter.copy(h, f)
 	return fmt.Sprintf("%x", h.Sum(nil)), err
 }
 
@@ -103,7 +107,7 @@ func partName(name, hash string) string {
 }
 
 // Only discard a regular partial copy that matches this source's prefix.
-func clearPartial(dir *os.Root, tmp string, src *os.File) error {
+func (a app) clearPartial(dir *os.Root, tmp string, src *os.File) error {
 	st, err := dir.Lstat(tmp)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -114,11 +118,12 @@ func clearPartial(dir *os.Root, tmp string, src *os.File) error {
 	if !singleFile(st) {
 		return errors.New("unsafe partial file")
 	}
-	want, err := digest(io.NewSectionReader(src, 0, st.Size()))
+	a.meter.begin("SD読み込み", st.Size())
+	want, err := a.digest(io.NewSectionReader(src, 0, st.Size()))
 	if err != nil {
 		return err
 	}
-	if err := verifyTemp(dir, tmp, want); err != nil {
+	if err := a.verifyTemp(dir, tmp, want); err != nil {
 		return err
 	}
 	return removeCreated(dir, tmp, st)
@@ -129,14 +134,19 @@ func existing(dir *os.Root, name string) (string, error) {
 	return hash, err
 }
 
-func (a app) fileDigest(f *os.File) (string, error) {
+func (a app) fileDigest(f *os.File, phase string, size int64) (string, error) {
+	a.meter.begin(phase, size)
 	if a.hashFile != nil {
 		return a.hashFile(f)
 	}
-	return digest(f)
+	return a.digest(f)
 }
 
 func (a app) checkedDigest(dir *os.Root, name string) (string, os.FileInfo, error) {
+	return a.digestAt(dir, name, "保存済み照合")
+}
+
+func (a app) digestAt(dir *os.Root, name, phase string) (string, os.FileInfo, error) {
 	st, err := dir.Lstat(name)
 	if err != nil {
 		return "", nil, err
@@ -144,10 +154,10 @@ func (a app) checkedDigest(dir *os.Root, name string) (string, os.FileInfo, erro
 	if !st.Mode().IsRegular() {
 		return "", nil, errors.New("unsafe destination file")
 	}
-	return a.readDigest(dir, name, st)
+	return a.readDigest(dir, name, st, phase)
 }
 
-func (a app) readDigest(dir *os.Root, name string, st os.FileInfo) (string, os.FileInfo, error) {
+func (a app) readDigest(dir *os.Root, name string, st os.FileInfo, phase string) (string, os.FileInfo, error) {
 	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", nil, err
@@ -165,7 +175,7 @@ func (a app) readDigest(dir *os.Root, name string, st os.FileInfo) (string, os.F
 	// SMB can report a delayed timestamp update after closing the writer.
 	// Accept only a full read bracketed by two identical snapshots.
 	for attempt := 0; attempt < 2; attempt++ {
-		hash, err := a.fileDigest(f)
+		hash, err := a.fileDigest(f, phase, st.Size())
 		if err != nil {
 			return "", nil, err
 		}
@@ -199,10 +209,11 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	if !same() {
 		return false, errors.New("source changed")
 	}
-	hash, err := a.fileDigest(src)
+	hash, err := a.fileDigest(src, "SD読み込み", it.info.Size())
 	if err != nil {
 		return false, err
 	}
+	a.meter.begin("保存済み照合", 0)
 	if match, e := a.legacyMatch(root, it, hash); e != nil {
 		return false, e
 	} else if match {
@@ -228,9 +239,10 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 			return false, e
 		}
 		if got == hash && same() {
-			if e := clearPartial(dir, partName(name, hash), src); e != nil {
+			if e := a.clearPartial(dir, partName(name, hash), src); e != nil {
 				return false, e
 			}
+			a.meter.begin("保存処理", 0)
 			if e := a.resumeTimes(dir, name, it, hash); e != nil {
 				return false, e
 			}
@@ -248,7 +260,7 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 		return false, err
 	}
 	tmp := partName(name, hash)
-	if err = clearPartial(dir, tmp, src); err != nil {
+	if err = a.clearPartial(dir, tmp, src); err != nil {
 		return false, err
 	}
 	f, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -265,7 +277,8 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 			_ = removeCreated(dir, tmp, created)
 		}
 	}()
-	n, err := io.Copy(f, src)
+	a.meter.begin("コピー", it.info.Size())
+	n, err := a.meter.copy(f, src)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -276,10 +289,11 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 		return false, errors.New("source changed during copy")
 	}
 	if a.cfg.Behavior.Verify {
-		if err = verifyTemp(dir, tmp, hash); err != nil {
+		if err = a.verifyTemp(dir, tmp, hash); err != nil {
 			return false, err
 		}
 	}
+	a.meter.begin("保存処理", 0)
 	if _, err = statCreated(dir, tmp, created); err != nil {
 		return false, err
 	}
@@ -338,7 +352,12 @@ func (a app) restoreFolderTimes(dir *os.Root, source string) error {
 }
 
 func verifyTemp(dir *os.Root, tmp, want string) error {
-	got, err := existing(dir, tmp)
+	return (app{}).verifyTemp(dir, tmp, want)
+}
+
+func (a app) verifyTemp(dir *os.Root, tmp, want string) error {
+	// Staging checks use the real digest independently of source and destination hooks.
+	got, _, err := (app{meter: a.meter}).digestAt(dir, tmp, "コピー照合")
 	if err != nil {
 		return err
 	}
@@ -376,7 +395,8 @@ func (a app) exclusiveCopy(dir *os.Root, tmp, name, want string, source os.FileI
 		err = a.markPending(created)
 	}
 	if err == nil {
-		_, err = io.Copy(out, in)
+		a.meter.begin("保存処理", source.Size())
+		_, err = a.meter.copy(out, in)
 	}
 	if err == nil {
 		err = out.Sync()
@@ -465,7 +485,7 @@ func (a app) verifyAndSetTimes(f *os.File, created, source os.FileInfo, want str
 		return err
 	}
 	if want != "" {
-		got, err := a.fileDigest(f)
+		got, err := a.fileDigest(f, "最終照合", source.Size())
 		if err != nil {
 			return err
 		}
@@ -475,6 +495,7 @@ func (a app) verifyAndSetTimes(f *os.File, created, source os.FileInfo, want str
 		if err := check(); err != nil {
 			return err
 		}
+		a.meter.begin("保存処理", 0)
 	}
 	if a.setTimes == nil {
 		a.setTimes = setFileTimes
