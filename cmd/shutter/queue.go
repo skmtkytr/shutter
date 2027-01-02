@@ -142,7 +142,7 @@ func (a app) readBatch(id string) (batch, error) {
 		!filepath.IsAbs(b.Card) || filepath.Clean(b.Card) != b.Card || b.UUID != "" && !volumeID.MatchString(b.UUID) {
 		return b, errors.New("invalid manifest")
 	}
-	b.Config.Behavior.Stage = a.cfg.Behavior.Stage
+	b.Config.Behavior = a.cfg.Behavior
 	if !reflect.DeepEqual(b.Config, a.cfg) {
 		return b, errors.New("queued configuration changed")
 	}

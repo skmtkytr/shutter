@@ -175,3 +175,28 @@ func TestStageReusesSlowMountedCache(t *testing.T) {
 	}
 	run(false, 0, 0)
 }
+
+func TestQueuedBehaviorChanges(t *testing.T) {
+	a, _, dst := stageFixture(t)
+	if err := a.run(false); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.Behavior.Notify = true
+	a.cfg.Behavior.Eject = true
+	a.cfg.Behavior.Verify = false
+	a.notify = func(string) {}
+	ejected := false
+	a.eject = func(string) error { ejected = true; return nil }
+	if err := a.run(false); err != nil || !ejected {
+		t.Fatal(err, ejected)
+	}
+	if p := readProgress(a.dir); p.Copied != 0 || !p.Ejected {
+		t.Fatal(p)
+	}
+	if err := a.upload(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "photo" {
+		t.Fatal(err)
+	}
+}
