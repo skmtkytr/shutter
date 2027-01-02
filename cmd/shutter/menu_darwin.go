@@ -39,11 +39,11 @@ func shutterSnapshot(path *C.char) *C.char {
 	dir := C.GoString(path)
 	now := time.Now()
 	p := withLiveTransfer(readProgress(dir), dir, now)
-	data, _ := json.Marshal(struct {
-		progress
-		History string
-		Display transferDisplay
-	}{p, lastHistory(dir), display(p, now)})
+	stageDir := supportDir(dir)
+	nas := readUpload(dir, stageDir)
+	m := menuJobs(p, nas, hasQueuedMedia(stageDir), now)
+	m.History = lastHistory(dir)
+	data, _ := json.Marshal(m)
 	return C.CString(string(data))
 }
 
@@ -53,9 +53,12 @@ func shutterAction(path *C.char, action C.int) *C.char {
 	if err != nil {
 		return C.CString("設定を確認してください　" + err.Error())
 	}
-	if action == 0 {
+	switch action {
+	case 0:
 		err = a.importCard(false)
-	} else {
+	case 4:
+		err = a.upload()
+	default:
 		var folder string
 		folder, err = a.menuFolder(action == 2)
 		if err == nil {
@@ -68,7 +71,7 @@ func shutterAction(path *C.char, action C.int) *C.char {
 	case errors.Is(err, errNoCard):
 		return C.CString("SD カードが見つかりません")
 	case errors.Is(err, syscall.EWOULDBLOCK):
-		return C.CString("ほかの取り込みが進行中です")
+		return C.CString("同じ処理がすでに進行中です")
 	case errors.Is(err, errOffline):
 		return C.CString("Finder で共有に接続してください")
 	default:

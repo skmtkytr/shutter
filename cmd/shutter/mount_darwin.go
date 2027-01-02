@@ -53,3 +53,5 @@ func fatCard(path string) bool {
 }
 
 func birthNS(st os.FileInfo) int64 { return st.Sys().(*syscall.Stat_t).Birthtimespec.Nano() }
+
+func restoreBirth(s *syscall.Stat_t, ns int64) { s.Birthtimespec = syscall.NsecToTimespec(ns) }

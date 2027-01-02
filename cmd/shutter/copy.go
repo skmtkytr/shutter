@@ -197,21 +197,33 @@ func (a app) readDigest(dir *os.Root, name string, st os.FileInfo, phase string)
 }
 
 func (a app) save(root *os.Root, it item) (bool, error) {
-	src, err := os.OpenFile(it.src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	source, phase := it.src, "SD読み込み"
+	if a.staged != nil {
+		a.cfg.Behavior.Verify = true
+		source, phase = a.staged.data, "Mac照合"
+	}
+	src, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = src.Close() }()
+	physical := it
+	if a.staged != nil {
+		it.info = a.staged.File.restore(it.info)
+	}
 	same := func() bool {
 		st, e := src.Stat()
-		return e == nil && it.matches(st)
+		return e == nil && physical.matches(st)
 	}
 	if !same() {
 		return false, errors.New("source changed")
 	}
-	hash, err := a.fileDigest(src, "SD読み込み", it.info.Size())
+	hash, err := a.fileDigest(src, phase, it.info.Size())
 	if err != nil {
 		return false, err
+	}
+	if a.staged != nil && hash != a.staged.Hash {
+		return false, errors.New("staged SHA256 mismatch")
 	}
 	a.meter.begin("保存済み照合", 0)
 	if match, e := a.legacyMatch(root, it, hash); e != nil {
@@ -246,6 +258,13 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 			if e := a.resumeTimes(dir, name, it, hash); e != nil {
 				return false, e
 			}
+			if a.staged != nil && st.ModTime().UnixMicro() != it.info.ModTime().UnixMicro() {
+				// A pending timestamp retry can change the verified stamp.
+				got, st, e = a.checkedDigest(dir, name)
+				if e != nil || got != hash {
+					return false, errors.New("resumed file changed")
+				}
+			}
 			if a.verified != nil {
 				*a.verified = verification{filepath.Join(filepath.Dir(it.rel), name), hash, metadata(st)}
 			}
@@ -260,38 +279,9 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 		return false, err
 	}
 	tmp := partName(name, hash)
-	if err = a.clearPartial(dir, tmp, src); err != nil {
-		return false, err
-	}
-	f, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	created, err := a.preparePart(dir, tmp, src, it, hash, same)
 	if err != nil {
 		return false, err
-	}
-	created, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return false, err
-	}
-	defer func() {
-		if tmp != "" {
-			_ = removeCreated(dir, tmp, created)
-		}
-	}()
-	a.meter.begin("コピー", it.info.Size())
-	n, err := a.meter.copy(f, src)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return false, err
-	}
-	if n != it.info.Size() || !same() {
-		return false, errors.New("source changed during copy")
-	}
-	if a.cfg.Behavior.Verify {
-		if err = a.verifyTemp(dir, tmp, hash); err != nil {
-			return false, err
-		}
 	}
 	a.meter.begin("保存処理", 0)
 	if _, err = statCreated(dir, tmp, created); err != nil {
@@ -312,7 +302,6 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	if err = removeCreated(dir, tmp, created); err != nil {
 		return false, err
 	}
-	tmp = ""
 	if err = a.completeFolder(dir, it); err != nil {
 		return false, err
 	}
@@ -323,8 +312,67 @@ func (a app) save(root *os.Root, it item) (bool, error) {
 	return true, nil
 }
 
+// A prior direct import may have finished writing the entire temporary
+// file. Verify it before reuse, even when its length matches.
+func (a app) preparePart(dir *os.Root, tmp string, src *os.File, it item, hash string, same func() bool) (os.FileInfo, error) {
+	if st, e := dir.Lstat(tmp); e == nil && singleFile(st) && st.Size() == it.info.Size() {
+		got, now, e := a.digestAt(dir, tmp, "コピー照合")
+		if e != nil {
+			return nil, e
+		}
+		if got != hash || !same() || !singleFile(now) || !os.SameFile(st, now) {
+			return nil, errors.New("temporary copy mismatch")
+		}
+		return now, nil
+	}
+	if err := a.clearPartial(dir, tmp, src); err != nil {
+		return nil, err
+	}
+	f, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	created, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	defer func() {
+		if tmp != "" {
+			_ = removeCreated(dir, tmp, created)
+		}
+	}()
+	a.meter.begin("コピー", it.info.Size())
+	n, err := a.meter.copy(f, src)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	if n != it.info.Size() || !same() {
+		return nil, errors.New("source changed during copy")
+	}
+	if a.cfg.Behavior.Verify {
+		if err = a.verifyTemp(dir, tmp, hash); err != nil {
+			return nil, err
+		}
+	}
+	tmp = ""
+	return created, nil
+}
+
 func (a app) restoreFolderTimes(dir *os.Root, source string) error {
-	original, err := os.Lstat(source)
+	var original os.FileInfo
+	var err error
+	if a.staged != nil {
+		original, err = dir.Stat(".")
+		if err == nil {
+			original = a.staged.Folder.restore(original)
+		}
+	} else {
+		original, err = os.Lstat(source)
+	}
 	if err != nil {
 		return err
 	}

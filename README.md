@@ -7,10 +7,10 @@ Import Sony and Insta360 Luna Ultra photos and videos from your Mac’s built-in
 Use [mise](https://mise.jdx.dev/) to install the prebuilt macOS release and ExifTool. The [public releases](https://github.com/skmtkytr/shutter/releases) include Apple silicon and Intel binaries. No GitHub login, token, or Go toolchain is required.
 
 ```sh
-mise use -g github:skmtkytr/shutter@0.5.0 exiftool@13.72
+mise use -g github:skmtkytr/shutter@0.6.0 exiftool@13.72
 ```
 
-If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.5.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
+If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.6.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
 
 If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
 
@@ -46,6 +46,7 @@ videos = "video"
 date_format = "20060102"
 
 [behavior]
+stage = false
 verify = true
 auto_eject = true
 notify = true
@@ -78,25 +79,38 @@ shutter import --dry-run
 
 The sample configuration enables verification, notifications, and automatic ejection after a successful import. **Leave the card inserted until the import finishes.** Check the destination before formatting the card.
 
+## Eject the card before the NAS upload finishes
+
+Set `stage = true` under `[behavior]` to use the Mac’s storage for photos and videos. Existing configurations keep direct imports by default.
+
+1. Run `shutter import`. Shutter copies new media into `~/Library/Application Support/shutter/staging/`, computes SHA-256 as it reads the SD card and verifies the local copy. It commits a manifest under `queue/` before automatic ejection. You can import without a NAS connection if the Mac has enough space.
+2. Wait for macOS to eject the card. If `auto_eject` is off, eject it in Finder after local verification. **Keep the originals on the card until the NAS upload succeeds.**
+3. Run `shutter upload` or click the NAS button in the menu. For unattended transfers, install the upload LaunchAgent below. The upload works without the SD card and another card can be imported while it runs.
+
+Shutter verifies the NAS copy, restores file and folder timestamps, and records the result before removing the local batch. On a network failure, reconnect and run `shutter upload` again. Incomplete batches may be checked again. A crash during a local copy, before a batch is committed, or during cleanup may leave unreferenced files in the staging directory. Check the card and the NAS before manually removing any leftovers. Keep the staging and queue directories together. Leave the destination and camera settings unchanged until the queue is empty. Turning staging off affects future imports. Already queued jobs still upload.
+
+Shutter reserves 10 GiB of free space when deciding whether a batch fits. If space is insufficient, it uses direct import instead and the card must stay inserted until NAS verification succeeds. The same applies to `shutter import --full-verify`. A dry run neither queues files nor starts an upload.
+
 ## Monitor progress
 
-Click the camera icon to see the last import, open either destination folder in Finder, or check the active import.
+Click the camera icon to see separate SD and NAS progress, open a destination in Finder or start either job. The detailed panel follows the SD import when both jobs are active. The SD status indicates when automatic ejection has succeeded. The NAS status indicates whether queued backups are waiting, transferring, on hold or complete.
 
 - **Overall progress** shows file counts and the combined size of fully processed files. A file counts once, even if Shutter reads it several times. Files skipped using verified metadata count toward this total.
-- **Current file** shows the file name, position in the queue, and progress through the current step. For example, the first of 16 clips may show 3.25 GB of 11.21 GB copied while the completed count is still zero. A new bar starts when Shutter switches from copying to verification. Keep the card inserted until the entire import succeeds.
+- **Current file** shows the file name, position in the queue, and progress through the current step. For example, the first of 16 clips may show 3.25 GB of 11.21 GB copied while the completed count is still zero. A new bar starts when Shutter switches from copying to verification. Only the SD job needs the card.
 - **Speed and time remaining** are estimates. The step estimate uses the average byte rate since that step began. The overall estimate uses elapsed time and the sizes of completed files that required content reads. It needs at least one such file and includes time spent verifying and saving. Speeds use decimal units. When updates stall, the panel hides stale estimates.
 
 The menu refreshes while open. If an older importer is running, the menu can still show file counts. An optional local `live-<PID>.json` sample beside `progress.json` can supply missing byte counters for that run. The menu ignores stale samples or mismatched jobs. New imports report bytes directly.
 
-Starting the menu alone does not start an import. The menu and command line use the same lock, so only one import runs at a time. Closing the menu does not disable a separate LaunchAgent.
+Starting the menu alone does not start an import. The menu and command line share a lock for card access and a separate lock for NAS writes. Closing the menu does not disable a separate LaunchAgent.
 
 | Command | Purpose |
 | --- | --- |
 | `shutter status` | Check the card and SMB connection |
+| `shutter upload` | Upload verified local batches and retry outstanding transfers |
 | `shutter history` | List recorded import times and counts |
 | `shutter doctor` | Diagnose configuration, dependencies, and mounted volumes |
 
-Progress and history are stored in `~/.config/shutter/progress.json` and `~/.config/shutter/history.log`. A check with no card present leaves the last result visible.
+Shutter stores card progress in `~/.config/shutter/progress.json`, NAS progress in `upload.json`, and completed backup history in `history.log` under the same directory. A check with no card present leaves the last result visible.
 
 ## Enable automatic imports (optional)
 
@@ -127,13 +141,45 @@ After a successful manual import, run the following block in zsh. It registers a
 )
 ```
 
-This job runs independently of the menu. Check `~/Library/Logs/shutter.log` if an import stalls. If registration fails after the plist is created, inspect the file before retrying. The setup block refuses to overwrite it.
+### Automatic upload for staged imports
 
-To turn off this job, wait for the current import to finish, then unload the agent and move the plist to your home directory.
+With `stage = true`, install this second job in zsh. It runs at login and checks for pending uploads every minute, even without an SD card. No upload takes place when the queue is empty.
 
 ```zsh
-launchctl bootout "gui/$(id -u)/com.skmtkytr.shutter" &&
-  mv -i ~/Library/LaunchAgents/com.skmtkytr.shutter.plist ~/
+(
+  set -eu
+  label=com.skmtkytr.shutter.upload
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  if [[ -e "$plist" || -L "$plist" ]]; then
+    echo "Existing LaunchAgent found at $plist"
+    exit 1
+  fi
+  bin=$(whence -p mise)
+  plutil -create xml1 "$plist"
+  plutil -insert Label -string "$label" "$plist"
+  plutil -insert ProgramArguments -json '["exec","--","shutter","upload"]' "$plist"
+  plutil -insert ProgramArguments.0 -string "$bin" "$plist"
+  plutil -insert WorkingDirectory -string "$HOME" "$plist"
+  plutil -insert EnvironmentVariables -json '{"MISE_AUTO_INSTALL":"false","MISE_EXEC_AUTO_INSTALL":"false"}' "$plist"
+  plutil -insert RunAtLoad -bool YES "$plist"
+  plutil -insert StartInterval -integer 60 "$plist"
+  plutil -insert StandardErrorPath -string "$HOME/Library/Logs/shutter-upload.log" "$plist"
+  plutil -lint "$plist"
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+)
+```
+
+These jobs run independently of the menu. Check `~/Library/Logs/shutter.log` or `~/Library/Logs/shutter-upload.log` if a job stalls. If registration fails after a plist is created, inspect it before retrying. The setup blocks refuse to overwrite existing files.
+
+Wait for both jobs to finish and confirm the NAS backup before disabling automation. To unload the jobs and move their plists to your home directory, run the following for the agents you installed.
+
+```zsh
+for label in com.skmtkytr.shutter com.skmtkytr.shutter.upload; do
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  [[ -f "$plist" ]] || continue
+  launchctl bootout "gui/$(id -u)/$label" && mv -i "$plist" ~/
+done
 ```
 
 ## What gets copied
