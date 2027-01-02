@@ -12,6 +12,7 @@ import (
 )
 
 type progress struct {
+	Transfer
 	State, Reason               string
 	Done, Total, Copied, Cached int
 	PID                         int
@@ -57,6 +58,7 @@ func readProgress(dir string) progress {
 		if errors.Is(e, syscall.EWOULDBLOCK) {
 			return p
 		}
+		p.clearPass()
 		p.State, p.Reason = "保留", "取り込みが中断されました。再実行してください"
 	}
 	return p

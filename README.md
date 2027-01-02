@@ -7,10 +7,10 @@ Import Sony and Insta360 Luna Ultra photos and videos from your Mac’s built-in
 Use [mise](https://mise.jdx.dev/) to install the prebuilt macOS release and ExifTool. The [public releases](https://github.com/skmtkytr/shutter/releases) include Apple silicon and Intel binaries. No GitHub login, token, or Go toolchain is required.
 
 ```sh
-mise use -g github:skmtkytr/shutter@0.4.0 exiftool@13.72
+mise use -g github:skmtkytr/shutter@0.5.0 exiftool@13.72
 ```
 
-If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.4.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
+If mise reports a 404 for Shutter, download the archive for your Mac from [GitHub Releases](https://github.com/skmtkytr/shutter/releases/tag/v0.5.0), verify it against `checksums.txt`, and extract `shutter` into a directory on your `PATH`. Install ExifTool separately with `mise use -g exiftool@13.72`.
 
 If your shell does not have mise activated, prefix the commands below with `mise exec --`, for example `mise exec -- shutter doctor`.
 
@@ -80,7 +80,13 @@ The sample configuration enables verification, notifications, and automatic ejec
 
 ## Monitor progress
 
-The camera icon opens a panel with the current phase, processed and newly copied counts, the last import, and shortcuts to both destination folders in Finder. The progress bar tracks each phase separately. Processed counts include verified copies that still match their recorded metadata. The panel shows how many files skipped a content read. The same count appears as `Cached` in `progress.json`.
+Click the camera icon to see the last import, open either destination folder in Finder, or check the active import.
+
+- **Overall progress** shows file counts and the combined size of fully processed files. A file counts once, even if Shutter reads it several times. Files skipped using verified metadata count toward this total.
+- **Current file** shows the file name, position in the queue, and progress through the current step. For example, the first of 16 clips may show 3.25 GB of 11.21 GB copied while the completed count is still zero. A new bar starts when Shutter switches from copying to verification. Keep the card inserted until the entire import succeeds.
+- **Speed and time remaining** are estimates. The step estimate uses the average byte rate since that step began. The overall estimate uses elapsed time and the sizes of completed files that required content reads. It needs at least one such file and includes time spent verifying and saving. Speeds use decimal units. When updates stall, the panel hides stale estimates.
+
+The menu refreshes while open. If an older importer is running, the menu can still show file counts. An optional local `live-<PID>.json` sample beside `progress.json` can supply missing byte counters for that run. The menu ignores stale samples or mismatched jobs. New imports report bytes directly.
 
 Starting the menu alone does not start an import. The menu and command line use the same lock, so only one import runs at a time. Closing the menu does not disable a separate LaunchAgent.
 

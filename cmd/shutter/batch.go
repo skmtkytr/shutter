@@ -107,7 +107,7 @@ func (a app) legacyMatch(root *os.Root, it item, want string) (bool, error) {
 	if st.Size() != it.info.Size() {
 		return false, nil
 	}
-	got, now, e := a.readDigest(root, rel, st)
+	got, now, e := a.readDigest(root, rel, st, "保存済み照合")
 	if e != nil {
 		return false, e
 	}
